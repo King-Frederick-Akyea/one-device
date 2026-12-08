@@ -16,6 +16,7 @@ const MIME = {
   '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8',
   '.json': 'application/json', '.zip': 'application/zip', '.webmanifest': 'application/manifest+json',
 };
+const EXT_OF = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/heic': '.heic', 'image/heif': '.heif', 'image/gif': '.gif', 'image/webp': '.webp', 'video/quicktime': '.mov', 'video/mp4': '.mp4', 'application/pdf': '.pdf', 'audio/x-m4a': '.m4a', 'audio/mpeg': '.mp3' };
 const mimeOf = (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
 const HISTORY_MAX = 400;
 
@@ -45,6 +46,8 @@ class Hub {
     s.key ||= crypto.randomBytes(18).toString('base64url');
     s.history ||= [];
     s.devices ||= {};
+    s.room ||= crypto.randomBytes(16).toString('base64url');
+    s.roomToken ||= crypto.randomBytes(32).toString('base64url');
     this.clock = 0; // monotonic order of events, for "who changed last" decisions
     for (const it of [...s.history].reverse()) it.seq = ++this.clock;
     return s;
@@ -55,6 +58,10 @@ class Hub {
   }
 
   get key() { return this.state.key; }
+  checkKey(k) { return typeof k === 'string' && k.length === this.key.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(this.key)); }
+  attachSocket(ws, url) { this._onSocket(ws, url); }
+  /** Private relay room: id is shared with phones (in the pairing link); the token proves this laptop owns it. */
+  get room() { return { id: this.state.room, token: this.state.roomToken }; }
   resetKey() {
     this.state.key = crypto.randomBytes(18).toString('base64url');
     this.state.devices = {};
@@ -76,7 +83,9 @@ class Hub {
     return out.sort((a, b) => a.score - b.score);
   }
   hostname() { return os.hostname(); }
-  pairUrl(addr = this.addresses()[0]?.address || '127.0.0.1') { return `http://${addr}:${this.port}/#k=${this.key}`; }
+  lanUrl(addr = this.addresses()[0]?.address || '127.0.0.1') { return `http://${addr}:${this.port}/#k=${this.key}`; }
+  /** Pairing link: through the relay when one is configured (works from any network), else the LAN address. */
+  pairUrl(relayUrl) { return relayUrl ? `${relayUrl.replace(/\/$/, '')}/#r=${this.state.room}&k=${this.key}` : this.lanUrl(); }
 
   // ---------- history ----------
   publicItem(it) { const { path: _p, ...rest } = it; return rest; }
@@ -171,10 +180,7 @@ class Hub {
     for (const ws of this.sockets) if (ws.readyState === 1) ws.send(data);
   }
 
-  _authed(req, url) {
-    const k = req.headers['x-key'] || url.searchParams.get('k');
-    return k && k.length === this.key.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(this.key));
-  }
+  _authed(req, url) { return this.checkKey(req.headers['x-key'] || url.searchParams.get('k')); }
   _device(req) {
     const h = (n) => { try { return decodeURIComponent(req.headers[n] || ''); } catch { return ''; } };
     const name = h('x-device-name') || (/iPhone|iPad/.test(req.headers['user-agent'] || '') ? 'iPhone' : 'Phone');
@@ -226,8 +232,30 @@ class Hub {
       return json(res, { action: 'none', text: '', message: 'Already in sync' });
     }
 
+    // POST /api/send: one URL for iPhone Shortcuts. Text and links land on the clipboard; anything else is saved as a file.
+    if (p === '/api/send' && req.method === 'POST') {
+      const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const named = req.headers['x-filename'] || url.searchParams.get('name');
+      const isText = !named && (!ct || ct.startsWith('text/') || ct === 'application/x-www-form-urlencoded' || ct === 'public.url' || ct === 'application/json');
+      if (isText) {
+        const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
+        if (!text.trim()) return json(res, { ok: false, message: 'Clipboard is empty' }, 400);
+        const dev = this._device(req);
+        const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text });
+        this.lastSeen[dev.id] = { text, seq: this.clock };
+        Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
+        return json(res, { ok: true, message: 'Sent to laptop' });
+      }
+      if (!named) {
+        const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ').replace(/:/g, '.');
+        const kind = ct.startsWith('image/') ? 'Photo' : ct.startsWith('video/') ? 'Video' : 'File';
+        url.searchParams.set('name', `${kind} ${stamp}${EXT_OF[ct] || ''}`);
+      }
+      return this._receiveFile(req, res, url);
+    }
+
     // POST /api/file: raw streamed upload, so the original bytes arrive untouched (no recompression).
-    if (p === '/api/file' && req.method === 'POST') return this._receiveFile(req, res);
+    if (p === '/api/file' && req.method === 'POST') return this._receiveFile(req, res, url);
 
     // GET /api/latest: the laptop's latest clipboard text, as plain text (handy for Shortcuts)
     if (p === '/api/latest') { const t = this.latestLaptopText(); res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(t?.text || ''); }
@@ -249,42 +277,68 @@ class Hub {
     res.writeHead(404); res.end();
   }
 
-  async _receiveFile(req, res) {
+  /**
+   * File upload. Either one request with the whole body, or resumable parts:
+   * headers x-upload-id, x-offset, x-total, x-final=1 on the last part (needed through the relay, which caps a request at 100 MB).
+   * A part whose offset doesn't match what's on disk gets 409 + the expected offset, so the client can resume.
+   */
+  async _receiveFile(req, res, url) {
     const dev = this._device(req);
     const laptop = isLoopback(req) && req.headers['x-from'] === 'laptop';
-    let name = safeName(decodeURIComponentSafe(req.headers['x-filename'] || '') || `file-${Date.now()}`);
-    const total = Number(req.headers['content-length'] || 0);
-    const id = /^[\w-]{8,64}$/.test(req.headers['x-item-id'] || '') ? req.headers['x-item-id'] : crypto.randomUUID();
-    const dir = laptop ? this.outbox : this.getSaveDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const finalPath = uniquePath(dir, name);
-    name = path.basename(finalPath);
-    const tmp = finalPath + '.part';
     const from = laptop ? 'This laptop' : dev.name;
+    const fromType = laptop ? 'laptop' : 'phone';
+    const offset = Number(req.headers['x-offset'] || 0);
+    const parted = req.headers['x-offset'] != null;
+    const final = !parted || req.headers['x-final'] === '1';
+    const idHdr = req.headers['x-upload-id'] || req.headers['x-item-id'] || '';
+    const id = /^[\w-]{8,64}$/.test(idHdr) ? idHdr : crypto.randomUUID();
+    this.uploads ||= new Map();
 
-    this.broadcast({ type: 'progress', id, name, from, fromType: laptop ? 'laptop' : 'phone', received: 0, total, mime: mimeOf(name) });
-    let received = 0, lastSent = 0, trail;
-    const tick = () => { lastSent = Date.now(); this.broadcast({ type: 'progress', id, name, from, received, total }); };
-    const out = fs.createWriteStream(tmp);
-    await new Promise((resolve, reject) => {
-      req.on('data', (chunk) => {
-        received += chunk.length;
-        clearTimeout(trail);
-        if (Date.now() - lastSent > 120) tick(); else trail = setTimeout(tick, 130); // trailing update so the bar never stalls
+    let up = this.uploads.get(id);
+    if (!up) {
+      if (offset !== 0) return json(res, { error: 'unknown upload', expected: 0 }, 409);
+      const rawName = req.headers['x-filename'] || url.searchParams.get('name') || '';
+      const name0 = safeName(decodeURIComponentSafe(rawName) || `file-${Date.now()}`);
+      const dir = laptop ? this.outbox : this.getSaveDir();
+      fs.mkdirSync(dir, { recursive: true });
+      const finalPath = uniquePath(dir, name0);
+      up = { finalPath, name: path.basename(finalPath), tmp: finalPath + '.part', received: 0, total: Number(req.headers['x-total'] || req.headers['content-length'] || 0) };
+      fs.writeFileSync(up.tmp, '');
+      this.uploads.set(id, up);
+      this.broadcast({ type: 'progress', id, name: up.name, from, fromType, deviceId: dev.id, received: 0, total: up.total, mime: mimeOf(up.name) });
+    }
+    if (offset !== up.received) { req.resume(); return json(res, { error: 'offset mismatch', expected: up.received }, 409); }
+
+    let lastSent = 0, trail;
+    const tick = () => { lastSent = Date.now(); this.broadcast({ type: 'progress', id, name: up.name, from, received: up.received, total: up.total }); };
+    const out = fs.createWriteStream(up.tmp, { flags: 'a' });
+    const start = up.received;
+    try {
+      await new Promise((resolve, reject) => {
+        req.on('data', (chunk) => {
+          up.received += chunk.length;
+          clearTimeout(trail);
+          if (Date.now() - lastSent > 120) tick(); else trail = setTimeout(tick, 130); // trailing update so the bar never stalls
+        });
+        req.on('aborted', () => reject(new Error('aborted')));
+        req.pipe(out);
+        out.on('finish', resolve);
+        out.on('error', reject);
       });
-      req.on('aborted', () => reject(new Error('aborted')));
-      req.pipe(out);
-      out.on('finish', resolve);
-      out.on('error', reject);
-    }).finally(() => clearTimeout(trail)).catch((e) => {
-      out.destroy(); fs.unlink(tmp, () => {});
-      this.broadcast({ type: 'progress-failed', id });
+    } catch (e) {
+      clearTimeout(trail); out.destroy();
+      if (!parted) { fs.unlink(up.tmp, () => {}); this.uploads.delete(id); this.broadcast({ type: 'progress-failed', id }); }
+      else { up.received = start; fs.truncate(up.tmp, start, () => {}); } // client resumes this part
       throw e;
-    });
-    fs.renameSync(tmp, finalPath);
-    const item = this.addItem({ id, kind: 'file', fromType: laptop ? 'laptop' : 'phone', from, deviceId: dev.id, name, size: received, mime: mimeOf(name), path: finalPath });
+    }
+    clearTimeout(trail);
+    if (!final) { tick(); return json(res, { ok: true, received: up.received }); }
+
+    this.uploads.delete(id);
+    fs.renameSync(up.tmp, up.finalPath);
+    const item = this.addItem({ id, kind: 'file', fromType, from, deviceId: dev.id, name: up.name, size: up.received, mime: mimeOf(up.name), path: up.finalPath });
     if (!laptop) Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
-    return json(res, { ok: true, id: item.id, name });
+    return json(res, { ok: true, id: item.id, name: up.name, message: `${up.name} sent to laptop` });
   }
 
   _sendFile(item, req, res, download) {
@@ -325,7 +379,9 @@ function readBody(req, limit) {
     req.on('error', reject);
   });
 }
-function isLoopback(req) { const a = req.socket.remoteAddress || ''; return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1'; }
+function isLoopback(req) {
+  if (req.headers['x-od-via'] === 'tunnel') return false; // arrived from a phone through the relay
+  const a = req.socket.remoteAddress || ''; return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1'; }
 function decodeURIComponentSafe(s) { try { return decodeURIComponent(s); } catch { return s; } }
 function safeName(n) { return n.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 180) || 'file'; }
 function uniquePath(dir, name) {

@@ -7,9 +7,19 @@ document.body.classList.add(isDesk ? 'desk' : 'phone');
 if (isDesk && window.desk.platform === 'darwin') document.body.classList.add('mac');
 
 // ---------- identity & key ----------
-const hashKey = new URLSearchParams(location.hash.slice(1)).get('k');
-if (hashKey) { localStorage.setItem('od.key', hashKey); history.replaceState(null, '', location.pathname + location.search); }
+const hashP = new URLSearchParams(location.hash.slice(1));
+if (hashP.get('k')) {
+  localStorage.setItem('od.key', hashP.get('k'));
+  if (hashP.get('r')) localStorage.setItem('od.room', hashP.get('r'));
+  history.replaceState(null, '', location.pathname + location.search);
+}
 const KEY = localStorage.getItem('od.key');
+// Opened from the hosted site: talk to the laptop through its private relay room (works on any network).
+// Opened from the laptop's LAN address (port 47100): talk to it directly (works with no internet at all).
+const ROOM = localStorage.getItem('od.room');
+const VIA_RELAY = !isDesk && location.port !== '47100' && !!ROOM;
+const BASE = VIA_RELAY ? `/r/${ROOM}` : '';
+let hubOnline = true;
 const DEVICE = (() => {
   if (isDesk) return { id: 'laptop', name: 'This laptop', type: 'laptop' };
   let id = localStorage.getItem('od.id');
@@ -19,7 +29,7 @@ const DEVICE = (() => {
   return { id, name, type: 'phone' };
 })();
 const headers = (extra = {}) => ({ 'x-key': KEY, 'x-device-id': encodeURIComponent(DEVICE.id), 'x-device-name': encodeURIComponent(DEVICE.name), ...extra });
-const itemUrl = (id, dl) => `/api/item/${id}?k=${encodeURIComponent(KEY)}${dl ? '&dl=1' : ''}`;
+const itemUrl = (id, dl) => `${BASE}/api/item/${id}?k=${encodeURIComponent(KEY)}${dl ? '&dl=1' : ''}`;
 
 // ---------- state ----------
 const feed = $('#feed');
@@ -184,7 +194,7 @@ setInterval(() => document.querySelectorAll('time[data-ts]').forEach((t) => (t.t
 // ---------- live connection ----------
 let ws, retry = 0;
 function connect() {
-  const u = new URL('/ws', location.href);
+  const u = new URL(BASE + '/ws', location.href);
   u.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   u.search = new URLSearchParams({ k: KEY, d: DEVICE.id, n: DEVICE.name, t: DEVICE.type });
   ws = new WebSocket(u);
@@ -193,6 +203,7 @@ function connect() {
     const m = JSON.parse(e.data);
     if (m.type === 'hello') { renderAll(m.history); setPresence(m.presence, true); }
     else if (m.type === 'presence') setPresence(m.presence, true);
+    else if (m.type === 'hub') { hubOnline = m.online; setPresence(presence, true); }
     else if (m.type === 'item') addItem(m.item);
     else if (m.type === 'remove') removeNode(m.id);
     else if (m.type === 'clear') [...nodes.keys()].forEach(removeNode);
@@ -214,7 +225,8 @@ function setPresence(list, online) {
   let text;
   if (!online) text = isDesk ? 'Starting…' : 'Reconnecting…';
   else if (isDesk) text = list.length ? `${[...new Set(list.map((d) => d.name))].join(', ')} connected` : 'No phone connected';
-  else text = 'Laptop connected';
+  else text = hubOnline ? (VIA_RELAY ? 'Laptop connected · anywhere' : 'Laptop connected') : 'Laptop is offline';
+  if (!isDesk && !hubOnline) { el.classList.remove('on'); el.classList.add('off'); }
   if (label.textContent !== text) {
     label.textContent = text;
     el.animate([{ transform: 'scale(.94)' }, { transform: 'scale(1)' }], { duration: 500, easing: spring.bouncy });
@@ -228,26 +240,41 @@ function uid() { return crypto.randomUUID?.() || ([1e7] + -1e3 + -4e3 + -8e3 + -
 async function sendText(text) {
   text = text.replace(/\s+$/, '');
   if (!text.trim()) return;
-  const r = await fetch('/api/text', { method: 'POST', headers: headers({ 'content-type': 'text/plain;charset=utf-8' }), body: text });
+  const r = await fetch(BASE + '/api/text', { method: 'POST', headers: headers({ 'content-type': 'text/plain;charset=utf-8' }), body: text });
   if (!r.ok) throw new Error('send failed');
   haptic();
 }
-function uploadFile(file, fromRect) {
+const PART = 32 * 1024 * 1024; // the relay accepts up to 100 MB per request; parts also make big videos resumable
+function postPart(id, file, offset, end, onProgress) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', BASE + '/api/file');
+    const h = headers({ 'x-filename': encodeURIComponent(file.name), 'x-upload-id': id, 'x-offset': String(offset), 'x-total': String(file.size), 'x-final': end >= file.size ? '1' : '0' });
+    for (const [k, v] of Object.entries(h)) xhr.setRequestHeader(k, v);
+    if (isDesk) xhr.setRequestHeader('x-from', 'laptop');
+    xhr.upload.onprogress = (e) => onProgress(offset + e.loaded);
+    xhr.onload = () => { let body = {}; try { body = JSON.parse(xhr.responseText); } catch {} resolve({ status: xhr.status, body }); };
+    xhr.onerror = () => resolve({ status: 0, body: {} });
+    xhr.send(file.slice(offset, end));
+  });
+}
+async function uploadFile(file, fromRect) {
   const id = uid();
   const localUrl = /^image\//.test(file.type) ? URL.createObjectURL(file) : null;
   const p = { name: file.name, total: file.size, received: 0, mime: file.type, fromType: isDesk ? 'laptop' : 'phone', deviceId: DEVICE.id, from: DEVICE.name, mineUpload: true, localUrl };
   const li = showPending(id, p);
   if (fromRect) flyTo(fromRect, li, localUrl, file.name);
-  return new Promise((resolve) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/file');
-    for (const [k, v] of Object.entries(headers({ 'x-filename': encodeURIComponent(file.name), 'x-item-id': id }))) xhr.setRequestHeader(k, v);
-    if (isDesk) xhr.setRequestHeader('x-from', 'laptop');
-    xhr.upload.onprogress = (e) => showPending(id, { received: e.loaded, total: e.total || file.size });
-    xhr.onload = () => { if (xhr.status >= 300) { toast('Upload failed'); removeNode(id); } else haptic(); resolve(); };
-    xhr.onerror = () => { toast('Lost connection. Try again'); removeNode(id); resolve(); };
-    xhr.send(file);
-  });
+  let offset = 0, failures = 0;
+  for (;;) {
+    const end = Math.min(file.size, offset + PART);
+    const r = await postPart(id, file, offset, end, (n) => showPending(id, { received: n, total: file.size }));
+    if (r.status === 200) { failures = 0; if (end >= file.size) break; offset = end; continue; }
+    if (r.status === 409 && typeof r.body.expected === 'number') { offset = r.body.expected; continue; } // resume where the laptop is
+    if (r.status === 503) { toast('Your laptop is offline'); removeNode(id); return; }
+    if (++failures > 6) { toast('Upload failed. Try again'); removeNode(id); return; }
+    await new Promise((res) => setTimeout(res, 600 * 2 ** failures)); // network blip: back off and resume
+  }
+  haptic();
 }
 async function sendFiles(files, fromRect) {
   files = [...files];
@@ -286,7 +313,7 @@ feed.addEventListener('click', async (e) => {
     toast(/iPhone|iPad/.test(navigator.userAgent) && kindOf(it) === 'image' ? 'Tip: long-press the photo › Save to Photos' : 'Saving…');
   } else if (act === 'open') window.desk.open(it.id);
   else if (act === 'reveal') window.desk.reveal(it.id);
-  else if (act === 'delete') fetch(`/api/item/${it.id}`, { method: 'DELETE', headers: headers() });
+  else if (act === 'delete') fetch(`${BASE}/api/item/${it.id}`, { method: 'DELETE', headers: headers() });
 });
 function flash(b) {
   if (!b) return;
@@ -317,7 +344,7 @@ $('#btn-clear').onclick = async () => {
   if (!items.size) return;
   const cards = [...feed.children];
   await Promise.all(cards.map((c, i) => leave(c, Math.min(i, 10) * 22)));
-  fetch('/api/clear', { method: 'POST', headers: headers() });
+  fetch(BASE + '/api/clear', { method: 'POST', headers: headers() });
 };
 
 // ---------- desk: drop & pick ----------
@@ -381,7 +408,7 @@ function openSheet(kind, title, html) {
   const from = isDesk ? [{ opacity: 0, transform: 'translate(-50%, -48%) scale(.94)' }, { opacity: 1, transform: 'translate(-50%, -50%) scale(1)' }]
     : [{ transform: 'translateY(100%)' }, { transform: 'translateY(0)' }];
   sheet.animate(from, { duration: 520, easing: spring.soft });
-  setTimeout(() => sheet.querySelector('button, [tabindex]')?.focus({ preventScroll: true }), 50);
+  sheet.tabIndex = -1; setTimeout(() => sheet.focus({ preventScroll: true }), 50);
 }
 async function closeSheet() {
   if (sheet.hidden) return;
@@ -409,53 +436,93 @@ sheet.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-copy]'); if (b) { await copyText(b.dataset.copy); flash(b); }
 });
 
+const RELAY_LABEL = { online: 'Works on any network', connecting: 'Connecting to relay…', offline: 'Relay unreachable · same Wi-Fi only', off: 'Same Wi-Fi only' };
 async function openPair() {
   const info = await window.desk.pairInfo();
-  const base = `http://${info.host}.local:${info.port}`;
-  const ipBase = `http://${info.addresses[0] || '127.0.0.1'}:${info.port}`;
+  const any = info.relayStatus === 'online';
   openSheet('pair', 'Connect your phone', `
     <div class="pair">
-      <div class="qr">${info.qr}</div>
-      <ol>
-        <li>Put your phone on the <b>same Wi-Fi</b>, or connect this laptop to your <b>phone's hotspot</b>. No internet needed.</li>
-        <li>Open your camera and <b>scan the code</b>.</li>
-        <li>In the browser, choose <b>Add to Home Screen</b> so One Device is one tap away.</li>
-      </ol>
+      <div class="qr" id="qr">${info.qr}</div>
+      <div>
+        <span class="badge ${any ? 'ok' : ''}"><i></i>${RELAY_LABEL[info.relayStatus] || ''}</span>
+        <ol>
+          <li>Open your phone's <b>camera</b> and scan the code. You pair once.</li>
+          <li>Tap <b>Share › Add to Home Screen</b> so One Device lives next to your apps.</li>
+          <li>${any ? 'From then on it works on <b>any network</b>: Wi-Fi, mobile data, anywhere.' : 'Keep the phone on the <b>same Wi-Fi</b> as this laptop, or on its hotspot.'}</li>
+        </ol>
+        ${info.relay ? `<button class="btn ghost small" id="qr-lan" type="button">No internet? Use the offline code</button>` : ''}
+      </div>
     </div>
-    <div class="seg" role="tablist"><span class="thumb"></span><button type="button" data-tab="ios" role="tab">iPhone gestures</button><button type="button" data-tab="android" role="tab">Android</button></div>
+    <div class="seg" role="tablist"><span class="thumb"></span><button type="button" data-tab="ios" role="tab">iPhone</button><button type="button" data-tab="android" role="tab">Android</button></div>
     <div id="tab-body"></div>`);
+  $('#qr-lan')?.addEventListener('click', (e) => {
+    const lan = e.currentTarget.dataset.lan === '1';
+    $('#qr').innerHTML = lan ? info.qr : info.qrLan;
+    e.currentTarget.dataset.lan = lan ? '0' : '1';
+    e.currentTarget.textContent = lan ? 'No internet? Use the offline code' : 'Back to the anywhere code';
+    $('#qr').animate([{ opacity: 0, transform: 'scale(.96)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: spring.soft });
+  });
   const body = $('#tab-body');
   segment($('#sheet-body'), (tab) => {
     body.innerHTML = tab === 'ios' ? `
       <ol class="steps">
-        <li><div>In the <b>Shortcuts</b> app, make a shortcut named <b>Sync Clipboard</b>: <b>Get Clipboard</b> → <b>Get Contents of URL</b> (Method <b>POST</b>, Request Body <b>File</b> = Clipboard), using this URL:${copyLine(base + '/api/tap')}</div></li>
-        <li><div>Add these headers. <b>X-Key</b>:${copyLine(info.key)}and <b>X-Device-Name</b> = <b>iPhone</b>.</div></li>
-        <li><div>Then <b>Get Dictionary Value</b> <i>action</i>. <b>If</b> it is <i>received</i>, <b>Get Dictionary Value</b> <i>text</i> → <b>Copy to Clipboard</b>. End with <b>Show Notification</b> using <i>message</i>.</div></li>
-        <li><div><b>Settings › Accessibility › Touch › Back Tap › Double Tap</b> → Sync Clipboard. Now double-tap the back of your phone: new copies go to the laptop, otherwise the laptop's latest copy comes to you.</div></li>
-        <li><div>For photos and files: make a <b>Send to Laptop</b> shortcut with <b>Show in Share Sheet</b> on. <b>Repeat with Each</b> input → <b>Get Contents of URL</b> <code>${esc(base)}/api/file</code>, POST, Body <b>File</b> = Repeat Item, headers <b>X-Key</b> and <b>X-Filename</b> = <i>Name</i>. Put <b>Get Latest Photos</b> in front of it on <b>Triple Tap</b> to send your newest photo or screenshot in one move.</div></li>
+        <li><div><b>Share › One Device</b>: from Photos, Files, Safari or any app, send photos, videos, links and text straight to this laptop at full quality.</div></li>
+        <li><div><b>Control Center button / Action Button</b>: one press opens a menu: <i>Send clipboard · Send latest photo · Pick photos · Get laptop clipboard</i>.</div></li>
+        <li><div>Both are set up <b>on the phone</b>: open One Device there, tap <b>Settings › Set up iPhone gestures</b>. It walks you through each step with copy buttons.</div></li>
       </ol>
-      <div class="note">If <code>${esc(info.host)}.local</code> doesn't resolve, use the IP instead: <b>${esc(ipBase)}</b>. Allow One Device through the firewall on private networks.</div>`
+      <div class="note">iPhone doesn't let any app respond to a shake in the background, so the Control Center button and the Action Button are the fastest reliable triggers.</div>`
     : `
       <ol class="steps">
-        <li><div>Scan the code in Chrome, then <b>⋮ › Add to Home screen</b>.</div></li>
-        <li><div>Tap the <b>+</b> button to send photos and videos at full quality, or paste text into the bar.</div></li>
-        <li><div>Whatever you copy on this laptop appears on the phone instantly while One Device is open there.</div></li>
-      </ol>
-      <div class="note">Android also gets a <b>shake-to-send</b> companion with a share-menu entry and a quick-settings tile, so you won't need to open anything. Address: <b>${esc(ipBase)}</b></div>`;
+        <li><div>Scan the code in <b>Chrome</b>, then tap <b>Install app</b>.</div></li>
+        <li><div>One Device now appears in Android's <b>Share menu</b>: Gallery › Share › One Device sends the original file.</div></li>
+        <li><div>Long-press the One Device icon for <b>Send clipboard</b> and <b>Pick files</b> shortcuts.</div></li>
+      </ol>`;
     body.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 380, easing: spring.soft });
   });
 }
 
+// Phone: guided iPhone Shortcuts setup. Every URL is one tap to copy.
+function openGestures() {
+  const root = VIA_RELAY ? `${location.origin}${BASE}` : location.origin;
+  const SEND = `${root}/api/send?k=${KEY}`;
+  const LATEST = `${root}/api/latest?k=${KEY}`;
+  openSheet('gestures', 'iPhone gestures', `
+    <p class="lede">Two shortcuts, about three minutes, once. ${VIA_RELAY ? 'They work on any network.' : '<b>Tip:</b> open One Device from the anywhere link first so these work off your Wi-Fi too.'}</p>
+    <h3 class="sub">1 · Share › One Device</h3>
+    <ol class="steps">
+      <li><div>Open <b>Shortcuts</b>, tap <b>+</b>, and name it <b>One Device</b>.</div></li>
+      <li><div>Tap <b>ⓘ</b> and turn on <b>Show in Share Sheet</b>.</div></li>
+      <li><div>Add <b>Repeat with Each</b> (item: <i>Shortcut Input</i>).</div></li>
+      <li><div>Inside it, add <b>Get Contents of URL</b> with this URL:${copyLine(SEND)}Tap <b>›</b>, set Method to <b>POST</b>, Request Body to <b>File</b>, and the file to <b>Repeat Item</b>.</div></li>
+      <li><div>Done. In Photos, tap <b>Share › One Device</b>. The original file goes to your laptop.</div></li>
+    </ol>
+    <h3 class="sub">2 · Control Center menu</h3>
+    <ol class="steps">
+      <li><div>New shortcut named <b>Laptop</b>. Add <b>Choose from Menu</b> with four options: <i>Send clipboard</i>, <i>Send latest photo</i>, <i>Pick photos</i>, <i>Get laptop clipboard</i>.</div></li>
+      <li><div><i>Send clipboard</i>: <b>Get Clipboard</b>, then <b>Get Contents of URL</b> (the same URL as above, POST, Request Body <b>File</b> = <i>Clipboard</i>).</div></li>
+      <li><div><i>Send latest photo</i>: <b>Get Latest Photos</b> (1, include screenshots), then <b>Get Contents of URL</b> (same URL, File = <i>Latest Photos</i>).</div></li>
+      <li><div><i>Pick photos</i>: <b>Select Photos</b> (Select Multiple on), then <b>Repeat with Each</b>, then <b>Get Contents of URL</b> (File = <i>Repeat Item</i>).</div></li>
+      <li><div><i>Get laptop clipboard</i>: <b>Get Contents of URL</b> with:${copyLine(LATEST)}then <b>Copy to Clipboard</b>.</div></li>
+      <li><div>Swipe down for <b>Control Center</b>, tap <b>+ › Add a Control › Shortcut</b> and pick <b>Laptop</b>. On iPhone 15 Pro and later you can also use <b>Settings › Action Button › Shortcut › Laptop</b>.</div></li>
+    </ol>
+    <div class="note">Keep this link private: it is your key. If your phone is lost, use <b>Reset pairing</b> on the laptop.</div>`);
+}
+
 async function openSettings() {
   if (!isDesk) {
+    const ios = /iPhone|iPad/.test(navigator.userAgent);
     openSheet('settings', 'This phone', `
+      ${ios ? `<div class="setting"><div><b>Set up iPhone gestures</b><small>Share › One Device, Control Center and Action Button</small></div><button class="btn accent small" id="gest" type="button">Set up</button></div>` : ''}
       <div class="setting"><div><b>Device name</b><small>How this phone appears on the laptop</small></div><button class="btn soft small" id="rename" type="button">${esc(DEVICE.name)}</button></div>
+      <div class="setting"><div><b>Connection</b><small>${VIA_RELAY ? 'Any network, through your private relay' : 'Same Wi-Fi, direct'}</small></div></div>
       <div class="setting"><div><b>Disconnect</b><small>Forget this laptop on this phone</small></div><button class="btn ghost small" id="forget" type="button">Forget</button></div>`);
+    $('#gest')?.addEventListener('click', () => closeSheet().then(openGestures));
     $('#rename').onclick = () => { const n = prompt('Name this phone', DEVICE.name); if (n?.trim()) { localStorage.setItem('od.name', n.trim()); location.reload(); } };
-    $('#forget').onclick = () => { localStorage.removeItem('od.key'); location.reload(); };
+    $('#forget').onclick = () => { localStorage.removeItem('od.key'); localStorage.removeItem('od.room'); location.reload(); };
     return;
   }
   const s = await window.desk.getSettings();
+  const relayStatus = await window.desk.relayStatus();
   const row = (key, title, sub) => `<div class="setting"><div><b>${title}</b><small>${sub}</small></div><button class="switch" role="switch" aria-checked="${!!s[key]}" data-key="${key}" type="button" aria-label="${title}"></button></div>`;
   openSheet('settings', 'Settings', `
     <div class="setting"><div><b>Received files go to</b><small id="set-dir">${esc(s.saveDir)}</small></div><button class="btn soft small" id="set-pick" type="button">Change</button></div>
@@ -463,12 +530,14 @@ async function openSettings() {
     ${row('syncImages', 'Include copied images', 'Screenshots and copied pictures sync too')}
     ${row('copyIncomingImages', 'Paste-ready photos', 'Photos from your phone also land on the clipboard')}
     ${row('openAtLogin', 'Start with this computer', 'Runs quietly in the tray')}
+    <div class="setting"><div><b>Any-network relay</b><small><span class="badge inline ${relayStatus === 'online' ? 'ok' : ''}"><i></i>${RELAY_LABEL[relayStatus]}</span></small><input class="field" id="set-relay" placeholder="https://one-device.you.workers.dev" value="${esc(s.relayUrl || '')}" spellcheck="false"></div></div>
     <div class="setting"><div><b>Reset pairing</b><small>Disconnects every phone. You'll scan the code again.</small></div><button class="btn ghost small" id="set-reset" type="button">Reset</button></div>`);
   sheet.querySelectorAll('.switch').forEach((sw) => (sw.onclick = async () => {
     const v = sw.getAttribute('aria-checked') !== 'true';
     sw.setAttribute('aria-checked', v);
     await window.desk.setSettings({ [sw.dataset.key]: v });
   }));
+  $('#set-relay').onchange = (e) => window.desk.setSettings({ relayUrl: e.target.value.trim().replace(/\/$/, '') });
   $('#set-pick').onclick = async () => { const n = await window.desk.pickFolder(); $('#set-dir').textContent = n.saveDir; };
   $('#set-reset').onclick = async () => { await window.desk.resetPairing(); location.reload(); };
 }
@@ -481,10 +550,36 @@ function toast(msg) {
   clearTimeout(toastEl._t); toastEl._t = setTimeout(() => toastEl.classList.remove('on'), 2200);
 }
 
+// ---------- installable app + Android Share menu ----------
+async function takeShared() {
+  if (!('caches' in self)) return;
+  const cache = await caches.open('od-share');
+  const keys = await cache.keys();
+  if (!keys.length) return;
+  const files = [];
+  for (const k of keys) {
+    const r = await cache.match(k);
+    if (r.headers.get('x-text')) await sendText(await r.text()).catch(() => toast('Not sent. Is the laptop on?'));
+    else files.push(new File([await r.blob()], decodeURIComponent(r.headers.get('x-name') || 'file'), { type: r.headers.get('content-type') }));
+    await cache.delete(k);
+  }
+  if (files.length) sendFiles(files);
+}
+function handleLaunch() {
+  const q = new URLSearchParams(location.search);
+  if (q.has('share')) takeShared();
+  if (q.get('action') === 'files') toast('Tap + to pick photos and files');
+  if (q.get('action') === 'paste') $('#btn-paste')?.hidden === false ? $('#btn-paste').click() : $('#compose').focus();
+  if (q.size) history.replaceState(null, '', '/');
+}
+if (!isDesk && isSecureContext && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
 // ---------- boot ----------
 if (!KEY) { $('#unpaired').hidden = false; }
 else {
-  fetch('/api/ping', { headers: headers() }).then((r) => {
+  fetch(BASE + '/api/ping', { headers: headers() }).then((r) => {
+    if (r.status === 503) { hubOnline = false; connect(); return; }
+    if (!isDesk) setTimeout(handleLaunch, 300);
     if (r.status === 401) { localStorage.removeItem('od.key'); $('#unpaired').hidden = false; $('#unpaired p').textContent = 'This code has expired. Scan the new QR code on your laptop.'; return; }
     connect();
   }).catch(() => setTimeout(() => location.reload(), 3000));

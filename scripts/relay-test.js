@@ -1,0 +1,83 @@
+// End-to-end test through the relay only (OD_SHOT=<dir> OD_RELAY=<relay url> npx electron .).
+// Phone traffic never touches the LAN server directly: everything goes phone -> relay -> laptop tunnel -> hub.
+const { BrowserWindow, app } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex').slice(0, 16);
+
+module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatus }) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const log = [];
+  const ok = (name, pass, extra = '') => log.push(`${pass ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
+  const R = `${relay}/r/${hub.room.id}`;
+  for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
+  ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
+
+  // Shortcut-style calls: key in the URL, no custom headers.
+  let r = await fetch(`${R}/api/send?k=${hub.key}`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello from mobile data' });
+  ok('shortcut text via relay', r.status === 200, JSON.stringify(await r.json()));
+  const photo = require('../src/main/icon').mark(900, { full: true });
+  r = await fetch(`${R}/api/send?k=${hub.key}`, { method: 'POST', headers: { 'content-type': 'image/png' }, body: photo });
+  const pj = await r.json();
+  ok('shortcut photo via relay (auto-named)', r.status === 200 && /^Photo .*\.png$/.test(pj.name), pj.name);
+  r = await fetch(`${R}/api/latest?k=${hub.key}`);
+  ok('get laptop clipboard via relay', r.status === 200);
+  r = await fetch(`${R}/api/send?k=wrong`, { method: 'POST', body: 'x' });
+  ok('wrong key rejected', r.status === 401, String(r.status));
+
+  // 40 MB single streamed upload (flow control) then download it back and compare bytes.
+  const big = crypto.randomBytes(40 * 1024 * 1024);
+  let t = Date.now();
+  r = await fetch(`${R}/api/file?k=${hub.key}&name=clip.mov`, { method: 'POST', body: big, duplex: 'half' });
+  const bj = await r.json();
+  ok('40 MB upload via relay', r.status === 200, `${((Date.now() - t) / 1000).toFixed(1)}s`);
+  t = Date.now();
+  const back = Buffer.from(await (await fetch(`${R}/api/item/${bj.id}?k=${hub.key}`)).arrayBuffer());
+  ok('40 MB download via relay is byte-identical', sha(back) === sha(big), `${((Date.now() - t) / 1000).toFixed(1)}s`);
+  const ranged = await fetch(`${R}/api/item/${bj.id}?k=${hub.key}`, { headers: { range: 'bytes=100-199' } });
+  const rb = Buffer.from(await ranged.arrayBuffer());
+  ok('video seeking (Range) via relay', ranged.status === 206 && rb.equals(big.subarray(100, 200)));
+
+  // Someone who knows the room id but not the laptop's token cannot impersonate the laptop.
+  const WebSocket = require('ws');
+  const evil = await new Promise((res) => { const w = new WebSocket(`${relay.replace(/^http/, 'ws')}/r/${hub.room.id}/hub?token=${'x'.repeat(40)}`); w.on('open', () => res('opened')); w.on('unexpected-response', (_q, s) => res(s.statusCode)); w.on('error', () => res('error')); });
+  ok('impostor laptop refused', evil === 403, String(evil));
+
+  // The phone web app, opened from the relay, uploads a 70 MB video in resumable parts.
+  const phone = new BrowserWindow({ width: 390, height: 844, show: true, webPreferences: { partition: 'relay-phone' } });
+  phone.webContents.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1');
+  await phone.loadURL(`${relay}/#r=${hub.room.id}&k=${hub.key}`);
+  await wait(1500);
+  const presence = await phone.webContents.executeJavaScript(`document.querySelector('.presence-label').textContent`);
+  ok('phone app connected through relay', /anywhere/.test(presence), presence);
+  await phone.webContents.executeJavaScript(`(() => {
+    const dt = new DataTransfer();
+    const buf = new Uint8Array(70 * 1024 * 1024); for (let i = 0; i < buf.length; i += 4096) buf[i] = i % 251;
+    dt.items.add(new File([buf], 'Trip.mov', { type: 'video/quicktime' }));
+    const inp = document.getElementById('file-input'); inp.files = dt.files; inp.dispatchEvent(new Event('change'));
+  })()`);
+  await wait(1200);
+  await phone.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'relay-phone-uploading.png'), i.toPNG()));
+  for (let i = 0; i < 120; i++) { if (fs.existsSync(path.join(hub.getSaveDir(), 'Trip.mov'))) break; await wait(500); }
+  const trip = path.join(hub.getSaveDir(), 'Trip.mov');
+  ok('70 MB phone upload in parts arrived intact', fs.existsSync(trip) && fs.statSync(trip).size === 70 * 1024 * 1024);
+  await wait(800);
+  await phone.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'relay-phone-done.png'), i.toPNG()));
+  await win.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'relay-desk.png'), i.toPNG()));
+
+  // Gestures guide renders on the phone
+  await phone.webContents.executeJavaScript(`document.getElementById('btn-settings').click()`);
+  await wait(700);
+  await phone.webContents.executeJavaScript(`document.getElementById('gest').click()`);
+  await wait(1100);
+  await phone.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'relay-phone-gestures.png'), i.toPNG()));
+
+  const errs = [...await win.webContents.executeJavaScript('window.__errs || []'), ...await phone.webContents.executeJavaScript('window.__errs || []')];
+  ok('no page errors', errs.length === 0, errs.join(' | '));
+  fs.writeFileSync(path.join(outDir, 'relay-log.txt'), log.join('\n'));
+  console.log('\n' + log.join('\n'));
+  app.isQuitting = true; app.quit();
+};

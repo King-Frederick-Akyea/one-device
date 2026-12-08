@@ -3,18 +3,21 @@ const path = require('path');
 const fs = require('fs');
 const QRCode = require('qrcode');
 const { Hub } = require('./hub');
+const { Tunnel } = require('./tunnel');
 const { trayIcon, appIcon } = require('./icon');
 const C = require('./clip');
 
 const DEV_ARGS = app.isPackaged ? [] : [path.resolve(__dirname, '..', '..')];
 const HOTKEY = 'CommandOrControl+Alt+Space';
+// Your private relay (Cloudflare Worker). Lets phones reach this laptop from any network.
+const DEFAULT_RELAY = process.env.OD_RELAY || '';
 
 const SHOT = process.env.OD_SHOT; // screenshot harness: isolated profile + scripted traffic
 if (SHOT) app.setPath('userData', path.join(SHOT, 'profile'));
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 app.setAppUserModelId('One Device');
 
-let win, tray, hub, settings;
+let win, tray, hub, settings, tunnel;
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 
 function loadSettings() {
@@ -26,7 +29,9 @@ function loadSettings() {
     syncImages: true,
     copyIncomingImages: true,
     openAtLogin: false,
+    relayUrl: DEFAULT_RELAY,
     ...s,
+    ...(process.env.OD_RELAY ? { relayUrl: process.env.OD_RELAY } : {}),
   };
 }
 function saveSettings() { fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2)); }
@@ -106,14 +111,18 @@ function createWindow() {
     titleBarStyle: 'hidden',
     titleBarOverlay: process.platform === 'darwin' ? undefined : { color: '#00000000', symbolColor: dark ? '#E9E5DE' : '#1A1917', height: 44 },
     trafficLightPosition: { x: 16, y: 15 },
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true, spellcheck: false },
   });
   win.loadURL(`http://127.0.0.1:${hub.port}/?desk=1#k=${hub.key}`);
   win.on('close', (e) => { if (!app.isQuitting) { e.preventDefault(); win.hide(); } });
   nativeTheme.on('updated', () => {
     if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#E9E5DE' : '#1A1917', height: 44 });
   });
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  // Locked down: the window can only ever show our own page; links open in the real browser.
+  const own = (u) => u.startsWith(`http://127.0.0.1:${hub.port}/`);
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e, url) => { if (!own(url)) { e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); } });
+  win.webContents.session.setPermissionRequestHandler((_wc, perm, cb) => cb(['clipboard-sanitized-write', 'clipboard-read', 'notifications'].includes(perm)));
 }
 function showWindow() { if (!win) return; if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
 function toggleWindow() { if (win.isVisible() && win.isFocused()) win.hide(); else showWindow(); }
@@ -157,26 +166,41 @@ function filesFromArgv(argv) {
   return argv.slice(i + 1).filter((a) => !a.startsWith('--') && fs.existsSync(a));
 }
 
+// ---------- relay (any network) ----------
+function startTunnel() {
+  tunnel?.stop(); tunnel = null;
+  if (!settings.relayUrl) { win?.webContents.send('relay', 'off'); return; }
+  tunnel = new Tunnel({ relayUrl: settings.relayUrl, room: hub.room.id, token: hub.room.token, port: hub.port, hub });
+  tunnel.on('status', (st) => win?.webContents.send('relay', st));
+  tunnel.start();
+}
+
 // ---------- IPC for the dashboard ----------
 function wireIpc() {
   ipcMain.handle('settings:get', () => settings);
   ipcMain.handle('settings:set', (_e, patch) => {
     Object.assign(settings, patch);
     if ('openAtLogin' in patch) app.setLoginItemSettings({ openAtLogin: !!patch.openAtLogin, args: [...DEV_ARGS, '--hidden'] });
-    saveSettings(); pushSettings(); return settings;
+    saveSettings(); pushSettings();
+    if ('relayUrl' in patch) startTunnel();
+    return settings;
   });
   ipcMain.handle('folder:pick', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], defaultPath: settings.saveDir, title: 'Where should phone files go?' });
     if (r.canceled) return settings;
     settings.saveDir = r.filePaths[0]; saveSettings(); pushSettings(); return settings;
   });
+  ipcMain.handle('relay:status', () => (tunnel ? tunnel.status : 'off'));
   ipcMain.handle('pair:info', async () => {
     const addrs = hub.addresses();
-    const url = hub.pairUrl(addrs[0]?.address);
+    const relay = settings.relayUrl ? settings.relayUrl.replace(/\/$/, '') : '';
+    const url = hub.pairUrl(relay);
     return {
-      url, key: hub.key, port: hub.port, host: hub.hostname(),
+      url, relay, room: hub.room.id, relayStatus: tunnel ? tunnel.status : 'off', lanUrl: hub.lanUrl(addrs[0]?.address),
+      key: hub.key, port: hub.port, host: hub.hostname(),
       addresses: addrs.map((a) => a.address),
       qr: await QRCode.toString(url, { type: 'svg', margin: 0, errorCorrectionLevel: 'M', color: { dark: '#1A1917', light: '#0000' } }),
+      qrLan: await QRCode.toString(hub.lanUrl(addrs[0]?.address), { type: 'svg', margin: 0, errorCorrectionLevel: 'M', color: { dark: '#1A1917', light: '#0000' } }),
     };
   });
   ipcMain.handle('pair:reset', () => { hub.resetKey(); return true; });
@@ -207,11 +231,16 @@ app.whenReady().then(async () => {
   }
   wireIpc();
   createWindow();
+  startTunnel();
   createTray();
   if (SHOT) {
     settings.saveDir = path.join(SHOT, 'received');
     win.webContents.on('console-message', (e) => console.log('[desk]', e.message));
-    win.once('ready-to-show', () => { showWindow(); require('../../scripts/shot')({ hub, win, outDir: SHOT }); });
+    win.once('ready-to-show', () => {
+      showWindow();
+      if (process.env.OD_RELAY) require('../../scripts/relay-test')({ hub, win, outDir: SHOT, relay: settings.relayUrl, tunnelStatus: () => tunnel?.status });
+      else require('../../scripts/shot')({ hub, win, outDir: SHOT });
+    });
     return;
   }
   startClipboardWatcher();
@@ -229,4 +258,4 @@ app.on('second-instance', (_e, argv) => {
   else showWindow();
 });
 app.on('window-all-closed', (e) => e.preventDefault?.());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); hub?.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); tunnel?.stop(); hub?.stop(); });

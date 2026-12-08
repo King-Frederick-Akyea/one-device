@@ -12,6 +12,7 @@
   <link rel="icon" href="/mark.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/mark-180.png" />
   <link rel="manifest" href="/manifest.webmanifest" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'self'" />
   <title>One Device</title>
   <link rel="stylesheet" href="/app.css" />
 </head>
@@ -110,7 +111,7 @@
   </section>
 
   <div class="toast" id="toast" role="status"></div>
-  <script>window.__errs=[];addEventListener("error",e=>__errs.push(String(e.message)));addEventListener("unhandledrejection",e=>__errs.push(String(e.reason)));</script>
+  <script src="/errs.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

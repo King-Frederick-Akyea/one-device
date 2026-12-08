@@ -1,0 +1,16 @@
+name = "one-device"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "../src/web"
+binding = "ASSETS"
+run_worker_first = ["/r/*"]
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

@@ -14,5 +14,7 @@ contextBridge.exposeInMainWorld('desk', {
   open: (id) => ipcRenderer.invoke('item:open', id),
   copy: (id) => ipcRenderer.invoke('item:copy', id),
   drag: (id) => ipcRenderer.send('item:drag', id),
+  relayStatus: () => ipcRenderer.invoke('relay:status'),
+  onRelay: (fn) => ipcRenderer.on('relay', (_e, s) => fn(s)),
   platform: process.platform,
 });
