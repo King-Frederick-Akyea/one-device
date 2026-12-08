@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#F3F0EA" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#141312" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="One Device" />
+  <link rel="icon" href="/mark.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/mark-180.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>One Device</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="top">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--accent)"/><circle cx="16" cy="16" r="6.9" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="2.4" fill="#fff"/></svg>
+        <span class="wordmark">One Device</span>
+      </div>
+      <button class="presence" id="presence" type="button" aria-live="polite">
+        <span class="dot"></span><span class="presence-label">Connecting…</span>
+      </button>
+      <div class="top-actions">
+        <button class="btn ghost desk-only" id="btn-pair" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="2" width="9" height="16" rx="2.5"/><path d="M8.5 15h3"/></svg>
+          <span>Connect phone</span>
+        </button>
+        <button class="btn icon ghost" id="btn-settings" type="button" aria-label="Settings">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h8M15 6h2M3 14h2M9 14h8"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main">
+      <aside class="send desk-only" id="send-panel">
+        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose files to send to your phone">
+          <div class="drop-art" aria-hidden="true">
+            <span class="sheet s1"></span><span class="sheet s2"></span><span class="sheet s3"></span>
+          </div>
+          <p class="drop-title">Drop anything here</p>
+          <p class="drop-sub">It appears on your phone instantly, at original quality.</p>
+          <span class="btn soft">Choose files</span>
+        </div>
+        <ul class="tips">
+          <li><kbd>Ctrl</kbd><kbd>C</kbd><span>Copied text and images sync to your phone automatically</span></li>
+          <li><kbd id="hk">Ctrl Alt Space</kbd><span>Opens One Device from anywhere</span></li>
+          <li><kbd>Right-click</kbd><span>Send to › One Device, from File Explorer</span></li>
+        </ul>
+        <button class="dest" id="dest" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6.5a2 2 0 0 1 2-2h3.2l1.8 2h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z"/></svg>
+          <span><small>Phone files arrive in</small><b id="dest-path">Downloads</b></span>
+          <i>Change</i>
+        </button>
+      </aside>
+
+      <section class="feed-wrap">
+        <div class="feed-head">
+          <h1><span class="desk-only">Everything you've moved</span><span class="phone-only">Recent</span></h1>
+          <button class="btn ghost small" id="btn-clear" type="button">Clear</button>
+        </div>
+        <ol class="feed" id="feed" aria-live="polite"></ol>
+        <div class="empty" id="empty" hidden>
+          <div class="empty-art" aria-hidden="true"><span></span><span></span></div>
+          <p class="empty-title">Nothing here yet</p>
+          <p class="empty-sub">Copy something, or send a photo. It will show up here on both devices.</p>
+        </div>
+      </section>
+    </main>
+
+    <!-- phone composer -->
+    <form class="dock phone-only" id="dock" autocomplete="off">
+      <button class="dock-btn" id="btn-files" type="button" aria-label="Send photos or files">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+      </button>
+      <div class="dock-field">
+        <textarea id="compose" rows="1" placeholder="Paste or type to send" enterkeyhint="send"></textarea>
+        <button class="dock-paste" id="btn-paste" type="button" hidden>Paste</button>
+        <button class="dock-send" id="btn-send" type="submit" aria-label="Send to laptop">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg>
+        </button>
+      </div>
+      <input type="file" id="file-input" multiple hidden />
+    </form>
+    <input type="file" id="desk-file-input" multiple hidden />
+  </div>
+
+  <!-- drop overlay (desk) -->
+  <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+    <div class="drop-overlay-card"><span class="ring"></span><p>Release to send to <b id="drop-target">your phone</b></p></div>
+  </div>
+
+  <!-- pairing screen (phone, not paired yet) -->
+  <section class="unpaired" id="unpaired" hidden>
+    <svg class="mark big" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--accent)"/><circle cx="16" cy="16" r="6.9" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="2.4" fill="#fff"/></svg>
+    <h1>Connect to your laptop</h1>
+    <p>On your laptop, open One Device and click <b>Connect phone</b>, then scan the QR code with your camera.</p>
+  </section>
+
+  <!-- sheets -->
+  <div class="scrim" id="scrim"></div>
+  <section class="sheet-panel" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
+    <div class="sheet-grab" aria-hidden="true"></div>
+    <header class="sheet-head"><h2 id="sheet-title"></h2><button class="btn icon ghost" id="sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15"/></svg></button></header>
+    <div class="sheet-body" id="sheet-body"></div>
+  </section>
+
+  <div class="toast" id="toast" role="status"></div>
+  <script>window.__errs=[];addEventListener("error",e=>__errs.push(String(e.message)));addEventListener("unhandledrejection",e=>__errs.push(String(e.reason)));</script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,232 @@
+const { app, BrowserWindow, Tray, Menu, nativeImage, Notification, ipcMain, shell, dialog, globalShortcut, nativeTheme } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const QRCode = require('qrcode');
+const { Hub } = require('./hub');
+const { trayIcon, appIcon } = require('./icon');
+const C = require('./clip');
+
+const DEV_ARGS = app.isPackaged ? [] : [path.resolve(__dirname, '..', '..')];
+const HOTKEY = 'CommandOrControl+Alt+Space';
+
+const SHOT = process.env.OD_SHOT; // screenshot harness: isolated profile + scripted traffic
+if (SHOT) app.setPath('userData', path.join(SHOT, 'profile'));
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+app.setAppUserModelId('One Device');
+
+let win, tray, hub, settings;
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+
+function loadSettings() {
+  let s = {};
+  try { s = JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); } catch {}
+  return {
+    saveDir: path.join(app.getPath('downloads'), 'One Device'),
+    syncClipboard: true,
+    syncImages: true,
+    copyIncomingImages: true,
+    openAtLogin: false,
+    ...s,
+  };
+}
+function saveSettings() { fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2)); }
+
+// ---------- clipboard watcher (laptop -> phones, automatic) ----------
+// Copies flagged as sensitive (password managers) are never synced.
+const clip = { text: '', imgSig: '', writtenText: null, writtenImgSig: null, busy: false, lastImgCheck: 0 };
+
+async function setClipText(t) { clip.writtenText = clip.text = t; await C.writeText(t); }
+async function setClipImage(src) {
+  const png = await C.writeImage(src);
+  if (png) clip.writtenImgSig = clip.imgSig = C.fingerprint(png);
+  return !!png;
+}
+async function pollClipboard() {
+  const text = await C.readText();
+  if (text && text !== clip.text) {
+    clip.text = text;
+    if (text === clip.writtenText || !text.trim() || text.length > 1_000_000 || await C.isSensitive()) return;
+    hub.addItem({ kind: 'text', fromType: 'laptop', from: 'This laptop', text });
+    return;
+  }
+  // Images are checked less often: reading one means encoding a PNG.
+  if (!settings.syncImages || text || Date.now() - clip.lastImgCheck < 1200 || !(await C.hasImage())) return;
+  clip.lastImgCheck = Date.now();
+  const png = await C.readImagePNG();
+  const sig = C.fingerprint(png);
+  if (!sig || sig === clip.imgSig) return;
+  clip.imgSig = sig;
+  if (sig === clip.writtenImgSig || await C.isSensitive()) return;
+  const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ').replace(/:/g, '.');
+  const name = `Clipboard image ${stamp}.png`;
+  const file = path.join(hub.outbox, name);
+  fs.writeFileSync(file, png);
+  hub.addItem({ kind: 'file', fromType: 'laptop', from: 'This laptop', name, size: png.length, mime: 'image/png', path: file, clip: true });
+}
+async function startClipboardWatcher() {
+  clip.text = await C.readText();
+  clip.imgSig = C.fingerprint(await C.readImagePNG());
+  setInterval(async () => {
+    if (!settings.syncClipboard || clip.busy) return;
+    clip.busy = true;
+    try { await pollClipboard(); } catch (e) { console.warn('clipboard poll', e.message); } finally { clip.busy = false; }
+  }, 500);
+}
+
+// ---------- phone -> laptop ----------
+async function onIncoming(item) {
+  try { await deliver(item); } catch (e) { console.warn('deliver failed', e); }
+}
+async function deliver(item) {
+  if (item.kind === 'text') {
+    await setClipText(item.text);
+    notify(`Copied from ${item.from}`, item.text.length > 140 ? item.text.slice(0, 140) + '…' : item.text);
+    return;
+  }
+  const isImage = /^image\/(png|jpeg|gif|bmp|webp)/.test(item.mime || '');
+  if (isImage && settings.copyIncomingImages) await setClipImage(item.path);
+  const kind = isImage ? 'Photo' : /^video\//.test(item.mime) ? 'Video' : 'File';
+  notify(`${kind} from ${item.from}`, `${item.name} saved to ${path.basename(path.dirname(item.path))}${isImage && settings.copyIncomingImages ? ', and copied, ready to paste' : ''}`, () => shell.showItemInFolder(item.path), item.path);
+}
+
+function notify(title, body, onClick, imagePath) {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({ title, body, silent: false, icon: imagePath && /\.(png|jpe?g)$/i.test(imagePath) ? imagePath : appIcon() });
+  n.on('click', () => (onClick ? onClick() : showWindow()));
+  n.show();
+}
+
+// ---------- window / tray ----------
+function createWindow() {
+  const dark = nativeTheme.shouldUseDarkColors;
+  win = new BrowserWindow({
+    width: 1080, height: 740, minWidth: 380, minHeight: 520, show: false,
+    title: 'One Device', icon: appIcon(),
+    backgroundColor: dark ? '#141312' : '#F3F0EA',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: process.platform === 'darwin' ? undefined : { color: '#00000000', symbolColor: dark ? '#E9E5DE' : '#1A1917', height: 44 },
+    trafficLightPosition: { x: 16, y: 15 },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: false },
+  });
+  win.loadURL(`http://127.0.0.1:${hub.port}/?desk=1#k=${hub.key}`);
+  win.on('close', (e) => { if (!app.isQuitting) { e.preventDefault(); win.hide(); } });
+  nativeTheme.on('updated', () => {
+    if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#E9E5DE' : '#1A1917', height: 44 });
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+}
+function showWindow() { if (!win) return; if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+function toggleWindow() { if (win.isVisible() && win.isFocused()) win.hide(); else showWindow(); }
+
+function createTray() {
+  tray = new Tray(trayIcon());
+  tray.setToolTip('One Device');
+  tray.on('click', toggleWindow);
+  const rebuild = () => tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open One Device', accelerator: HOTKEY, click: showWindow },
+    { label: 'Send files to phone…', click: pickAndShare },
+    { type: 'separator' },
+    { label: 'Sync clipboard', type: 'checkbox', checked: settings.syncClipboard, click: (m) => { settings.syncClipboard = m.checked; saveSettings(); pushSettings(); } },
+    { label: 'Open received folder', click: () => { fs.mkdirSync(settings.saveDir, { recursive: true }); shell.openPath(settings.saveDir); } },
+    { type: 'separator' },
+    { label: 'Quit One Device', click: () => { app.isQuitting = true; app.quit(); } },
+  ]));
+  rebuild();
+  tray.rebuild = rebuild;
+}
+async function pickAndShare() {
+  const r = await dialog.showOpenDialog({ properties: ['openFile', 'multiSelections'], title: 'Send to phone' });
+  if (!r.canceled) hub.shareLaptopPaths(r.filePaths);
+}
+function pushSettings() { win?.webContents.send('settings', settings); tray?.rebuild?.(); }
+
+// Windows Explorer: right-click > Send to > One Device
+function ensureSendTo() {
+  if (process.platform !== 'win32') return;
+  try {
+    const link = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'SendTo', 'One Device (phone).lnk');
+    shell.writeShortcutLink(link, fs.existsSync(link) ? 'replace' : 'create', {
+      target: process.execPath, args: [...DEV_ARGS.map((a) => `"${a}"`), '--send'].join(' '),
+      description: 'Send to your phone with One Device', icon: process.execPath, iconIndex: 0,
+    });
+  } catch (e) { console.warn('SendTo link failed', e.message); }
+}
+function filesFromArgv(argv) {
+  const i = argv.indexOf('--send');
+  if (i < 0) return [];
+  return argv.slice(i + 1).filter((a) => !a.startsWith('--') && fs.existsSync(a));
+}
+
+// ---------- IPC for the dashboard ----------
+function wireIpc() {
+  ipcMain.handle('settings:get', () => settings);
+  ipcMain.handle('settings:set', (_e, patch) => {
+    Object.assign(settings, patch);
+    if ('openAtLogin' in patch) app.setLoginItemSettings({ openAtLogin: !!patch.openAtLogin, args: [...DEV_ARGS, '--hidden'] });
+    saveSettings(); pushSettings(); return settings;
+  });
+  ipcMain.handle('folder:pick', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], defaultPath: settings.saveDir, title: 'Where should phone files go?' });
+    if (r.canceled) return settings;
+    settings.saveDir = r.filePaths[0]; saveSettings(); pushSettings(); return settings;
+  });
+  ipcMain.handle('pair:info', async () => {
+    const addrs = hub.addresses();
+    const url = hub.pairUrl(addrs[0]?.address);
+    return {
+      url, key: hub.key, port: hub.port, host: hub.hostname(),
+      addresses: addrs.map((a) => a.address),
+      qr: await QRCode.toString(url, { type: 'svg', margin: 0, errorCorrectionLevel: 'M', color: { dark: '#1A1917', light: '#0000' } }),
+    };
+  });
+  ipcMain.handle('pair:reset', () => { hub.resetKey(); return true; });
+  ipcMain.handle('share:paths', (_e, paths) => hub.shareLaptopPaths(paths).map((i) => hub.publicItem(i)));
+  ipcMain.handle('share:pick', pickAndShare);
+  ipcMain.handle('item:reveal', (_e, id) => { const it = hub.getItem(id); if (it?.path) shell.showItemInFolder(it.path); });
+  ipcMain.handle('item:open', (_e, id) => { const it = hub.getItem(id); if (it?.path) shell.openPath(it.path); });
+  ipcMain.handle('item:copy', async (_e, id) => {
+    const it = hub.getItem(id);
+    if (!it) return false;
+    if (it.kind === 'text') { await setClipText(it.text); return true; }
+    return setClipImage(it.path);
+  });
+  ipcMain.on('item:drag', (e, id) => {
+    const it = hub.getItem(id);
+    if (!it?.path) return;
+    let icon = nativeImage.createFromPath(it.path);
+    icon = icon.isEmpty() ? appIcon() : icon.resize({ width: 96 });
+    e.sender.startDrag({ file: it.path, icon });
+  });
+}
+
+app.whenReady().then(async () => {
+  settings = loadSettings();
+  hub = new Hub({ dataDir: app.getPath('userData'), getSaveDir: () => settings.saveDir, onIncoming });
+  try { await hub.start(); } catch (e) {
+    dialog.showErrorBox('One Device', `Couldn't start on port ${hub.port}: ${e.message}`); app.quit(); return;
+  }
+  wireIpc();
+  createWindow();
+  createTray();
+  if (SHOT) {
+    settings.saveDir = path.join(SHOT, 'received');
+    win.webContents.on('console-message', (e) => console.log('[desk]', e.message));
+    win.once('ready-to-show', () => { showWindow(); require('../../scripts/shot')({ hub, win, outDir: SHOT }); });
+    return;
+  }
+  startClipboardWatcher();
+  ensureSendTo();
+  globalShortcut.register(HOTKEY, toggleWindow);
+
+  const initial = filesFromArgv(process.argv);
+  if (initial.length) hub.shareLaptopPaths(initial);
+  if (!process.argv.includes('--hidden') && !initial.length) win.once('ready-to-show', showWindow);
+});
+
+app.on('second-instance', (_e, argv) => {
+  const files = filesFromArgv(argv);
+  if (files.length) { hub.shareLaptopPaths(files); notify('Sent to phone', files.length === 1 ? path.basename(files[0]) : `${files.length} files`); }
+  else showWindow();
+});
+app.on('window-all-closed', (e) => e.preventDefault?.());
+app.on('will-quit', () => { globalShortcut.unregisterAll(); hub?.stop(); });
