@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#F3F0EA" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#141312" media="(prefers-color-scheme: dark)" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
+  <link rel="icon" href="/mark.svg" type="image/svg+xml" />
+  <title>Get One Device</title>
+  <link rel="stylesheet" href="/app.css" />
+  <link rel="stylesheet" href="/download.css" />
+</head>
+<body class="dl">
+  <header class="dl-top">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--accent)"/><circle cx="16" cy="16" r="6.9" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="2.4" fill="#fff"/></svg>
+      <span class="wordmark">One Device</span>
+    </div>
+  </header>
+  <main class="dl-main">
+    <section class="hero">
+      <h1>Your phone and laptop,<br><em>as one device.</em></h1>
+      <p class="lead">Copy on one and it's on the other. Send photos and videos at full quality from any network, or with no internet at all.</p>
+      <div class="cta">
+        <a class="btn accent big" id="dl-main" href="#">Download for Windows</a>
+        <span class="small-print" id="dl-note">Free · installs in seconds · updates itself</span>
+      </div>
+      <nav class="others" id="others" aria-label="Other platforms"></nav>
+    </section>
+    <figure class="scene" aria-hidden="true">
+      <div class="laptop"><div class="screen"><span class="row r1"></span><span class="row r2"></span><span class="row r3"></span><span class="landed"></span></div><div class="base"></div></div>
+      <div class="phone"><div class="notch"></div><span class="photo"></span></div>
+      <span class="fly"></span>
+    </figure>
+  </main>
+  <section class="steps-row">
+    <div><b>1 · Install</b><p>Run the installer. One Device sits quietly in your tray.</p></div>
+    <div><b>2 · Pair once</b><p>Scan the code with your phone camera. That's the whole setup.</p></div>
+    <div><b>3 · Forget about it</b><p>Copy, share, send. It's simply there, on Wi-Fi or mobile data.</p></div>
+  </section>
+  <script src="/download.js"></script>
+</body>
+</html>

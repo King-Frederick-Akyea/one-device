@@ -10,7 +10,8 @@ const C = require('./clip');
 const DEV_ARGS = app.isPackaged ? [] : [path.resolve(__dirname, '..', '..')];
 const HOTKEY = 'CommandOrControl+Alt+Space';
 // Your private relay (Cloudflare Worker). Lets phones reach this laptop from any network.
-const DEFAULT_RELAY = process.env.OD_RELAY || '';
+const CONFIG = (() => { try { return require('../config.json'); } catch { return {}; } })();
+const DEFAULT_RELAY = process.env.OD_RELAY || CONFIG.relayUrl || '';
 
 const SHOT = process.env.OD_SHOT; // screenshot harness: isolated profile + scripted traffic
 if (SHOT) app.setPath('userData', path.join(SHOT, 'profile'));
@@ -32,6 +33,7 @@ function loadSettings() {
     relayUrl: DEFAULT_RELAY,
     ...s,
     ...(process.env.OD_RELAY ? { relayUrl: process.env.OD_RELAY } : {}),
+    ...(!s.relayUrl && DEFAULT_RELAY ? { relayUrl: DEFAULT_RELAY } : {}),
   };
 }
 function saveSettings() { fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2)); }
@@ -166,6 +168,20 @@ function filesFromArgv(argv) {
   return argv.slice(i + 1).filter((a) => !a.startsWith('--') && fs.existsSync(a));
 }
 
+// ---------- updates: download quietly from GitHub Releases, install on next restart ----------
+function startAutoUpdate() {
+  if (!app.isPackaged) return;
+  try {
+    const { autoUpdater } = require('electron-updater');
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('update-downloaded', (i) => notify('One Device updated', `Version ${i.version} installs when you restart`, () => { app.isQuitting = true; autoUpdater.quitAndInstall(); }));
+    autoUpdater.on('error', () => {});
+    const check = () => autoUpdater.checkForUpdates().catch(() => {});
+    check(); setInterval(check, 6 * 3600 * 1000);
+  } catch (e) { console.warn('updater unavailable', e.message); }
+}
+
 // ---------- relay (any network) ----------
 function startTunnel() {
   tunnel?.stop(); tunnel = null;
@@ -238,6 +254,7 @@ app.whenReady().then(async () => {
     win.webContents.on('console-message', (e) => console.log('[desk]', e.message));
     win.once('ready-to-show', () => {
       showWindow();
+      if (app.isPackaged) return; // test harness scripts are not shipped
       if (process.env.OD_RELAY) require('../../scripts/relay-test')({ hub, win, outDir: SHOT, relay: settings.relayUrl, tunnelStatus: () => tunnel?.status });
       else require('../../scripts/shot')({ hub, win, outDir: SHOT });
     });
@@ -245,6 +262,7 @@ app.whenReady().then(async () => {
   }
   startClipboardWatcher();
   ensureSendTo();
+  startAutoUpdate();
   globalShortcut.register(HOTKEY, toggleWindow);
 
   const initial = filesFromArgv(process.argv);

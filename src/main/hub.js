@@ -36,6 +36,7 @@ class Hub {
     this.outbox = path.join(dataDir, 'outbox');
     fs.mkdirSync(this.outbox, { recursive: true });
     this.state = this._load();
+    fs.writeFileSync(this.storeFile, JSON.stringify(this.state)); // persist new keys at once, so pairing survives the first restart
     this.lastSeen = {}; // deviceId -> last clipboard text that device is known to hold (for the one-gesture /api/tap)
     this.sockets = new Set();
   }

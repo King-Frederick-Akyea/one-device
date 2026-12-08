@@ -1,0 +1,19 @@
+# Any change to the phone app or relay goes live on Cloudflare in about a minute.
+name: Deploy relay and phone app
+on:
+  push:
+    branches: [main]
+    paths: ['relay/**', 'src/web/**']
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: relay } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

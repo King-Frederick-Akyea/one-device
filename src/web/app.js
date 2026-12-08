@@ -575,6 +575,7 @@ function handleLaunch() {
 if (!isDesk && isSecureContext && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 // ---------- boot ----------
+if (!KEY && !isDesk && !/iPhone|iPad|Android/.test(navigator.userAgent) && location.port !== '47100') location.replace('/download.html'); // a computer opened the site: show downloads
 if (!KEY) { $('#unpaired').hidden = false; }
 else {
   fetch(BASE + '/api/ping', { headers: headers() }).then((r) => {
