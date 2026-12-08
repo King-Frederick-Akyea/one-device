@@ -41,10 +41,13 @@ function mark(size, { mono = false, full = false } = {}) {
 
 let _app, _tray;
 function appIcon() { return (_app ||= ni().createFromBuffer(mark(256))); }
-function trayIcon() {
+function trayIcon(mac = false) {
   if (_tray) return _tray;
-  const img = ni().createFromBuffer(mark(16), { scaleFactor: 1 });
-  img.addRepresentation({ scaleFactor: 2, buffer: mark(32) });
+  // macOS menu bar: a monochrome template image that follows light/dark menu bars automatically.
+  const sz = mac ? 18 : 16;
+  const img = ni().createFromBuffer(mark(sz, { mono: mac }), { scaleFactor: 1 });
+  img.addRepresentation({ scaleFactor: 2, buffer: mark(sz * 2, { mono: mac }) });
+  if (mac) img.setTemplateImage(true);
   return (_tray = img);
 }
 module.exports = { appIcon, trayIcon, mark };

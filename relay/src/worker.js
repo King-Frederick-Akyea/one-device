@@ -97,7 +97,7 @@ export class Room extends DurableObject {
     const headers = {};
     for (const [k, v] of request.headers) if (!HOP.has(k)) headers[k] = v;
     const { readable, writable } = new TransformStream();
-    const s = { writer: writable.getWriter(), readable, credit: WINDOW, wake: null, got: 0 };
+    const s = { writer: writable.getWriter(), readable, credit: WINDOW, wake: null, got: 0, seen: Date.now() };
     const head = new Promise((resolve) => { s.head = resolve; });
     this.streams.set(id, s);
     this.send(hub, { t: 'req', id, method: request.method, path, headers });
@@ -113,7 +113,7 @@ export class Room extends DurableObject {
             for (let o = 0; o < value.byteLength; o += FRAME) {
               while (s.credit <= 0) await new Promise((r) => (s.wake = r));
               if (!this.streams.has(id)) return;
-              s.credit--;
+              s.credit--; s.seen = Date.now();
               hub.send(frame(T_REQ_BODY, id, value.subarray(o, o + FRAME)));
             }
           }
@@ -122,9 +122,14 @@ export class Room extends DurableObject {
       } catch { this.send(hub, { t: 'abort', id }); }
     })();
 
-    const timer = setTimeout(() => s.head?.(Response.json({ error: 'laptop did not answer' }, { status: 504, headers: cors() })), 30000);
+    // Give up only when nothing has moved for 30 s: a slow network uploading a big video keeps going.
+    const timer = setInterval(() => {
+      if (Date.now() - s.seen < 30000) return;
+      s.head?.(Response.json({ error: 'laptop did not answer' }, { status: 504, headers: cors() }));
+      s.head = null; this.streams.delete(id);
+    }, 5000);
     const res = await head;
-    clearTimeout(timer);
+    clearInterval(timer);
     return res;
   }
 
@@ -150,7 +155,7 @@ export class Room extends DurableObject {
         break;
       case 'res-end': if (s) { s.writer.close().catch(() => {}); this.streams.delete(m.id); } break;
       case 'abort': if (s) { s.head?.(new Response('aborted', { status: 502 })); s.writer.abort().catch(() => {}); this.streams.delete(m.id); } break;
-      case 'credit': if (s) { s.credit += m.n; s.wake?.(); s.wake = null; } break;
+      case 'credit': if (s) { s.credit += m.n; s.seen = Date.now(); s.wake?.(); s.wake = null; } break;
       case 'event': {
         const targets = m.sid ? this.ctx.getWebSockets('sid:' + m.sid) : this.phones();
         for (const p of targets) if (p.deserializeAttachment()?.accepted) { try { p.send(m.data); } catch {} }

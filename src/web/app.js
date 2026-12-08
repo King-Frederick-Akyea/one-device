@@ -244,7 +244,7 @@ async function sendText(text) {
   if (!r.ok) throw new Error('send failed');
   haptic();
 }
-const PART = 32 * 1024 * 1024; // the relay accepts up to 100 MB per request; parts also make big videos resumable
+const PART = 8 * 1024 * 1024; // resumable parts: a dropped connection only re-sends the last 8 MB
 function postPart(id, file, offset, end, onProgress) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
@@ -372,7 +372,12 @@ if (isDesk) {
   $('#dest').onclick = () => window.desk.pickFolder();
   $('#btn-pair').onclick = openPair;
   $('#presence').onclick = () => (presence.length ? null : openPair());
-  $('#hk').textContent = window.desk.platform === 'darwin' ? '⌘ ⌥ Space' : 'Ctrl Alt Space';
+  const os = window.desk.platform;
+  $('#hk').textContent = os === 'darwin' ? '⌃ ⌥ O' : 'Ctrl Alt Space';
+  $('#kc').textContent = os === 'darwin' ? '⌘ C' : 'Ctrl C';
+  const tip = $('#tip-os');
+  if (os === 'darwin') tip.innerHTML = '<kbd>Dock</kbd><span>Drop files on the One Device icon to send them</span>';
+  else if (os !== 'win32') tip.innerHTML = '<kbd>Tray</kbd><span>Send files to phone… from the One Device tray icon</span>';
 }
 
 // ---------- phone: composer ----------

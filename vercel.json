@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "echo no install needed",
+  "buildCommand": "echo no build needed",
+  "outputDirectory": "src/web",
+  "redirects": [
+    { "source": "/(.*)", "destination": "https://one-device.akyeaking2007.workers.dev/$1", "permanent": false }
+  ]
+}

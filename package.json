@@ -72,8 +72,21 @@
       "icon": "build/icon.png",
       "artifactName": "One-Device.${ext}",
       "extendInfo": {
-        "LSUIElement": false
-      }
+        "LSUIElement": false,
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Any file",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.item"
+            ]
+          }
+        ]
+      },
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
     },
     "linux": {
       "target": [
@@ -82,15 +95,18 @@
       ],
       "category": "Utility",
       "icon": "build/icon.png",
-      "artifactName": "One-Device-${arch}.${ext}"
+      "artifactName": "One-Device-${arch}.${ext}",
+      "maintainer": "One Device <noreply@users.noreply.github.com>",
+      "synopsis": "Phone and laptop as one device"
     },
     "publish": [
       {
         "provider": "github",
-        "owner": "OWNER",
+        "owner": "King-Frederick-Akyea",
         "repo": "one-device",
         "releaseType": "release"
       }
     ]
-  }
+  },
+  "homepage": "https://github.com/King-Frederick-Akyea/one-device"
 }

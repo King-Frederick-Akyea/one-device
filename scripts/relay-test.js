@@ -11,10 +11,26 @@ const sha = (b) => crypto.createHash('sha256').update(b).digest('hex').slice(0, 
 module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatus }) {
   fs.mkdirSync(outDir, { recursive: true });
   const log = [];
-  const ok = (name, pass, extra = '') => log.push(`${pass ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
+  const ok = (name, pass, extra = '') => { const l = `${pass ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`; log.push(l); console.log('[test]', l); };
+  process.on('unhandledRejection', (e) => console.log('[test] ERROR', e && (e.cause?.message || e.message), String(e?.stack).split(String.fromCharCode(10))[1]));
   const R = `${relay}/r/${hub.room.id}`;
   for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
   ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
+
+  // OD_TEST=download: only measure laptop -> phone through the relay (file put on the laptop over loopback).
+  if (process.env.OD_TEST === 'download') {
+    const mb = Number(process.env.OD_MB || 40), data = crypto.randomBytes(mb * 1024 * 1024);
+    const up = await (await fetch(`http://127.0.0.1:${hub.port}/api/file?k=${hub.key}&name=dl.bin`, { method: 'POST', body: data, duplex: 'half' })).json();
+    const t0 = Date.now(); let got = 0, last = t0;
+    try {
+      const res = await fetch(`${R}/api/item/${up.id}?k=${hub.key}`);
+      console.log('[test] status', res.status, res.headers.get('content-length'));
+      const parts = [];
+      for await (const c of res.body) { parts.push(c); got += c.length; if (Date.now() - last > 5000) { last = Date.now(); console.log('[test] got', (got / 1048576).toFixed(1), 'MB at', ((Date.now() - t0) / 1000).toFixed(0), 's'); } }
+      ok(`${mb} MB download via relay`, sha(Buffer.concat(parts)) === sha(data), `${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    } catch (e) { ok(`${mb} MB download via relay`, false, `${e.cause?.message || e.message} after ${(got / 1048576).toFixed(1)} MB, ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
+    return app.exit(0);
+  }
 
   // Shortcut-style calls: key in the URL, no custom headers.
   let r = await fetch(`${R}/api/send?k=${hub.key}`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello from mobile data' });
@@ -61,7 +77,7 @@ module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatu
   })()`);
   await wait(1200);
   await phone.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'relay-phone-uploading.png'), i.toPNG()));
-  for (let i = 0; i < 120; i++) { if (fs.existsSync(path.join(hub.getSaveDir(), 'Trip.mov'))) break; await wait(500); }
+  for (let i = 0; i < 900; i++) { if (fs.existsSync(path.join(hub.getSaveDir(), "Trip.mov"))) break; await wait(500); }
   const trip = path.join(hub.getSaveDir(), 'Trip.mov');
   ok('70 MB phone upload in parts arrived intact', fs.existsSync(trip) && fs.statSync(trip).size === 70 * 1024 * 1024);
   await wait(800);

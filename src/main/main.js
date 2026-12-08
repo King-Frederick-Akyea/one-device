@@ -8,7 +8,10 @@ const { trayIcon, appIcon } = require('./icon');
 const C = require('./clip');
 
 const DEV_ARGS = app.isPackaged ? [] : [path.resolve(__dirname, '..', '..')];
-const HOTKEY = 'CommandOrControl+Alt+Space';
+const MAC = process.platform === 'darwin';
+// macOS already uses Cmd+Opt+Space (Finder search) and Ctrl+Opt+Space (input sources), so the Mac gets Ctrl+Opt+O.
+const HOTKEY = MAC ? 'Control+Alt+O' : 'Control+Alt+Space';
+const CONFIG_REPO = () => (CONFIG.repo || '');
 // Your private relay (Cloudflare Worker). Lets phones reach this laptop from any network.
 const CONFIG = (() => { try { return require('../config.json'); } catch { return {}; } })();
 const DEFAULT_RELAY = process.env.OD_RELAY || CONFIG.relayUrl || '';
@@ -19,6 +22,16 @@ if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 app.setAppUserModelId('One Device');
 
 let win, tray, hub, settings, tunnel;
+
+// macOS: files dropped on the Dock icon (or opened with One Device) go to the phone.
+const pendingOpen = [];
+app.on('will-finish-launching', () => {
+  app.on('open-file', (e, p) => {
+    e.preventDefault();
+    if (hub) { hub.shareLaptopPaths([p]); notify('Sent to phone', path.basename(p)); } else pendingOpen.push(p);
+  });
+});
+app.on('activate', () => showWindow()); // clicking the Dock icon reopens the window
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 
 function loadSettings() {
@@ -130,7 +143,7 @@ function showWindow() { if (!win) return; if (win.isMinimized()) win.restore(); 
 function toggleWindow() { if (win.isVisible() && win.isFocused()) win.hide(); else showWindow(); }
 
 function createTray() {
-  tray = new Tray(trayIcon());
+  tray = new Tray(trayIcon(MAC));
   tray.setToolTip('One Device');
   tray.on('click', toggleWindow);
   const rebuild = () => tray.setContextMenu(Menu.buildFromTemplate([
@@ -171,6 +184,7 @@ function filesFromArgv(argv) {
 // ---------- updates: download quietly from GitHub Releases, install on next restart ----------
 function startAutoUpdate() {
   if (!app.isPackaged) return;
+  if (MAC) return startMacUpdateCheck();
   try {
     const { autoUpdater } = require('electron-updater');
     autoUpdater.autoDownload = true;
@@ -180,6 +194,26 @@ function startAutoUpdate() {
     const check = () => autoUpdater.checkForUpdates().catch(() => {});
     check(); setInterval(check, 6 * 3600 * 1000);
   } catch (e) { console.warn('updater unavailable', e.message); }
+}
+
+// macOS only installs updates in place for apps signed with a paid Apple certificate.
+// Until then: check GitHub for a newer release and offer the download.
+function startMacUpdateCheck() {
+  const repo = CONFIG_REPO(); if (!repo) return;
+  const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+  let told = '';
+  const check = async () => {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: { accept: 'application/vnd.github+json' } });
+      if (!r.ok) return;
+      const v = String((await r.json()).tag_name || '').replace(/^v/, '');
+      if (v && v !== told && newer(v, app.getVersion())) {
+        told = v;
+        notify('One Device update', `Version ${v} is ready. Click to download.`, () => shell.openExternal(`https://github.com/${repo}/releases/latest/download/One-Device.dmg`));
+      }
+    } catch {}
+  };
+  check(); setInterval(check, 6 * 3600 * 1000);
 }
 
 // ---------- relay (any network) ----------
@@ -265,7 +299,7 @@ app.whenReady().then(async () => {
   startAutoUpdate();
   globalShortcut.register(HOTKEY, toggleWindow);
 
-  const initial = filesFromArgv(process.argv);
+  const initial = [...filesFromArgv(process.argv), ...pendingOpen.splice(0)];
   if (initial.length) hub.shareLaptopPaths(initial);
   if (!process.argv.includes('--hidden') && !initial.length) win.once('ready-to-show', showWindow);
 });

@@ -1,5 +1,5 @@
 // Picks the right installer for this computer. Files come from the latest GitHub Release.
-const REPO = 'OWNER/one-device';
+const REPO = 'King-Frederick-Akyea/one-device';
 const base = `https://github.com/${REPO}/releases/latest/download/`;
 const ua = navigator.userAgent;
 const builds = {
