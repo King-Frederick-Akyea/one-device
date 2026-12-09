@@ -1,0 +1,15 @@
+ProductName:		macOS
+ProductVersion:		26.7.2
+BuildVersion:		25G332
+
+build/shortcuts/Laptop Clipboard.shortcut: OK
+== sign Laptop Clipboard.shortcut
+Error: In order to do this, you must be signed into iCloud.
+FAILED exit 1
+build/shortcuts/Send to Laptop.shortcut: OK
+== sign Send to Laptop.shortcut
+Error: In order to do this, you must be signed into iCloud.
+FAILED exit 1
+total 0
+drwxr-xr-x   2 runner  staff   64 Dec  9 20:43 .
+drwxr-xr-x  16 runner  staff  512 Dec  9 20:43 ..
