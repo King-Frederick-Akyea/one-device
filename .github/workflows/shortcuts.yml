@@ -1,0 +1,35 @@
+# iPhone only imports shortcut files signed by a Mac. This signs the two One Device shortcuts on a GitHub macOS
+# runner and commits them to src/web/shortcuts/, where the phone app's "Add shortcut" buttons find them.
+name: Sign iPhone shortcuts
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/shortcuts.js', '.github/workflows/shortcuts.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sign:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: node scripts/shortcuts.js build/shortcuts
+      - name: Sign
+        run: |
+          mkdir -p src/web/shortcuts
+          sw_vers
+          for f in build/shortcuts/*.shortcut; do
+            plutil -lint "$f"
+            plutil -convert binary1 "$f"
+            shortcuts sign --mode anyone --input "$f" --output "src/web/shortcuts/$(basename "$f")"
+          done
+          ls -la src/web/shortcuts
+      - name: Commit signed files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/web/shortcuts
+          git commit -m "Signed iPhone shortcuts" || echo "nothing changed"
+          git pull --rebase origin main
+          git push origin HEAD:main
