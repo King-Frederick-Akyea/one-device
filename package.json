@@ -1,6 +1,6 @@
 {
   "name": "one-device",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Phone and laptop as one device: clipboard, photos, videos and files, offline, full quality.",
   "main": "src/main/main.js",
   "scripts": {
@@ -16,6 +16,7 @@
   "type": "commonjs",
   "dependencies": {
     "electron-updater": "^6.8.11",
+    "multicast-dns": "^7.2.5",
     "qrcode": "^1.5.4",
     "ws": "^8.23.1"
   },

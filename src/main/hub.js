@@ -218,10 +218,30 @@ class Hub {
     });
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
-      this.server.listen(this.port, '0.0.0.0', () => resolve(this.port));
+      this.server.listen(this.port, '0.0.0.0', () => { this._startMdns(); resolve(this.port); });
     });
   }
-  stop() { this.server?.close(); for (const ws of this.sockets) ws.terminate(); }
+  stop() { this.server?.close(); this.mdns?.destroy(); for (const ws of this.sockets) ws.terminate(); }
+
+  // ---------- local name ----------
+  // The laptop's Wi-Fi address changes (DHCP), so phones on the same Wi-Fi reach it by a fixed name,
+  // onedevice-xxxxxx.local, answered here over multicast DNS (how printers and AirPlay are found). No internet.
+  get lanHost() { return `onedevice-${this.state.room.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, '0')}.local`; }
+  _startMdns() {
+    if (this.port !== 47100 && !process.env.OD_MDNS) return; // test copies don't announce themselves
+    try {
+      this.mdns = require('multicast-dns')({ reuseAddr: true, loopback: true });
+      this.mdns.on('error', () => {});
+      this.mdns.on('query', (q) => {
+        const name = this.lanHost.toLowerCase();
+        if (!q.questions.some((x) => x.name.toLowerCase() === name && (x.type === 'A' || x.type === 'ANY'))) return;
+        const answers = this.addresses().map((a) => ({ name: this.lanHost, type: 'A', ttl: 120, flush: true, data: a.address }));
+        if (answers.length) this.mdns.respond({ answers });
+      });
+    } catch (e) { console.warn('mdns unavailable', e.message); }
+  }
+  /** What a phone needs to reach this laptop directly: name, port and the Wi-Fi it's on. */
+  lanInfo() { return { host: this.lanHost, ip: this.addresses()[0]?.address || null, port: this.port, wifi: this.wifi || null }; }
 
   _onSocket(ws, url) {
     ws.device = { id: url.searchParams.get('d') || 'unknown', name: url.searchParams.get('n') || 'Device', type: url.searchParams.get('t') || 'phone' };
@@ -230,7 +250,7 @@ class Hub {
       this.state.devices[ws.device.id] = { name: ws.device.name, seen: Date.now() };
       this._saveSoon();
     }
-    ws.send(JSON.stringify({ type: 'hello', history: this.state.history.slice(0, 120).map((i) => this.publicItem(i)), presence: this.presence(), paired: this.paired() }));
+    ws.send(JSON.stringify({ type: 'hello', history: this.state.history.slice(0, 120).map((i) => this.publicItem(i)), presence: this.presence(), paired: this.paired(), lan: this.lanInfo() }));
     this.broadcast({ type: 'presence', presence: this.presence(), paired: this.paired() });
     ws.on('close', () => { this.sockets.delete(ws); this.broadcast({ type: 'presence', presence: this.presence(), paired: this.paired() }); });
     ws.on('message', (d) => { if (String(d) === 'ping') { try { ws.send('pong'); } catch {} } });
@@ -356,6 +376,13 @@ class Hub {
       if (c && c.exp > Date.now() && code === c.code) return json(res, { key: this.key, room: this.state.room });
       if (c && ++c.misses >= 8) this._code = null; // too many wrong guesses: the laptop shows a fresh code
       return json(res, { error: 'wrong code' }, 404);
+    }
+    // GET /direct: a test page. If the phone can open it, Wi-Fi transfers skip the internet entirely.
+    if (p === '/direct') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>One Device</title>
+<body style="font:600 22px -apple-system,system-ui,sans-serif;background:#f6f1ea;color:#2b2420;display:grid;place-items:center;min-height:90vh;text-align:center;margin:0">
+<div><div style="font-size:64px;color:#e4572e">&#10003;</div>Direct connection works<p style="font-weight:400;font-size:16px;opacity:.7">Your phone reached ${os.hostname().replace(/[<>&"]/g, '')} over Wi-Fi.<br>No internet used.</p></div>`);
     }
     if (req.method === 'GET' && !p.startsWith('/api/')) return this._static(p, res);
     if (!this._authed(req, url)) { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"not paired"}'); }

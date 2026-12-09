@@ -317,12 +317,34 @@ function wireIpc() {
   });
 }
 
+// The Wi-Fi name tells the iPhone shortcuts when they can skip the internet and talk to this laptop directly.
+function readWifi() {
+  const cmd = process.platform === 'win32' ? ['netsh', ['wlan', 'show', 'interfaces']]
+    : process.platform === 'darwin' ? ['/usr/sbin/networksetup', ['-getairportnetwork', 'en0']]
+    : ['nmcli', ['-t', '-f', 'active,ssid', 'dev', 'wifi']];
+  return new Promise((resolve) => require('child_process').execFile(cmd[0], cmd[1], { windowsHide: true, timeout: 5000 }, (err, out = '') => {
+    let m;
+    if (process.platform === 'win32') m = out.match(/^\s*SSID\s*:\s*(.+)$/m);
+    else if (process.platform === 'darwin') m = out.match(/Network:\s*(.+)$/m);
+    else m = out.match(/^yes:(.+)$/m);
+    resolve(m ? m[1].trim() : null);
+  }));
+}
+function watchWifi() {
+  const check = async () => {
+    const w = await readWifi();
+    if (w !== hub.wifi) { hub.wifi = w; hub.broadcast?.({ type: 'lan', lan: hub.lanInfo() }); }
+  };
+  check(); setInterval(check, 60 * 1000);
+}
+
 app.whenReady().then(async () => {
   settings = loadSettings();
   hub = new Hub({ port: SHOT ? Number(process.env.OD_PORT || 47101) : 47100, dataDir: app.getPath('userData'), getSaveDir: () => settings.saveDir, onIncoming });
   try { await hub.start(); } catch (e) {
     dialog.showErrorBox('One Device', `Couldn't start on port ${hub.port}: ${e.message}`); app.quit(); return;
   }
+  watchWifi();
   wireIpc();
   createWindow();
   startTunnel();

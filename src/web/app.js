@@ -51,7 +51,7 @@ const feed = $('#feed');
 const items = new Map();   // id -> item
 const nodes = new Map();   // id -> <li>
 const pending = new Map(); // id -> {name,total,received,...}
-let presence = [], paired = [];
+let presence = [], paired = [], lan = null;
 
 // ---------- formatting ----------
 const fmtBytes = (n) => { if (!n && n !== 0) return ''; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${u[i]}`; };
@@ -218,6 +218,7 @@ function connect() {
     if (e.data === 'pong') return;
     const m = JSON.parse(e.data);
     if (m.paired) paired = m.paired;
+    if (m.lan) lan = m.lan;
     if (m.type === 'hello') { renderAll(m.history); setPresence(m.presence, true); }
     else if (m.type === 'presence') setPresence(m.presence, true);
     else if (m.type === 'hub') { hubOnline = m.online; setPresence(presence, true); }
@@ -521,51 +522,71 @@ async function openPair() {
   });
 }
 
-// Phone: build the two iPhone shortcuts (Apple only lets a Mac signed in to iCloud make one-tap installs).
-// Kept as short as possible: the laptop does all the thinking, so there's no If or menu to build.
+// Phone: build the iPhone shortcuts (Apple only lets a Mac signed in to iCloud make one-tap installs).
+// A tiny helper shortcut picks the route: on the laptop's Wi-Fi it talks to the laptop directly
+// (no internet, full Wi-Fi speed, no size limit); anywhere else it goes through the relay.
 function openGestures() {
-  const root = VIA_RELAY ? `${location.origin}${BASE}` : location.origin;
-  const LINK = `${root}/api/sc?k=${KEY}&d=${encodeURIComponent(DEVICE.id + '-sc')}&n=${encodeURIComponent(DEVICE.name)}`;
-  const SEND = `${LINK}&do=send`, SYNC = `${LINK}&do=sync`;
+  const q = `/api/sc?k=${KEY}&d=${encodeURIComponent(DEVICE.id + '-sc')}&n=${encodeURIComponent(DEVICE.name)}`;
+  const AWAY = VIA_RELAY ? `${location.origin}${BASE}${q}` : null;
+  const L = lan || {};
+  const HOME = L.host ? `http://${L.host}:${L.port}${q}` : (!VIA_RELAY ? `${location.origin}${q}` : null);
+  const HOME_IP = L.ip ? `http://${L.ip}:${L.port}${q}` : null;
+  const wifi = L.wifi;
+  const both = AWAY && HOME && wifi;
+  const helper = both ? `
+    <ol class="steps">
+      <li><div>In <b>Shortcuts</b>, tap <b>+</b>. Name it <b>One Device Link</b>.</div></li>
+      <li><div>Add <b>Get Network Details</b>. It should read <i>Get Network Name of Wi-Fi</i>.</div></li>
+      <li><div>Add <b>If</b>. Set it to <i>If Network Details <b>is</b></i> and type your Wi-Fi name exactly:${copyLine(wifi)}</div></li>
+      <li><div>Add <b>Text</b> and drag it <b>between If and Otherwise</b>. Paste the Wi-Fi link:${copyLine(HOME)}</div></li>
+      <li><div>Add another <b>Text</b> and drag it <b>between Otherwise and End If</b>. Paste the anywhere link:${copyLine(AWAY)}</div></li>
+    </ol>
+    <div class="note">That's the whole trick: at home the phone talks to the laptop over Wi-Fi with <b>no internet</b>, at full speed (a few seconds for a big video). Away, it uses the internet.</div>`
+    : `<div class="note">${!wifi ? 'Open this on the phone while the laptop is <b>on Wi-Fi and running One Device</b>, and the guide will include the fast Wi-Fi route.' : 'Open One Device from the anywhere link (scan the code on the laptop) to also get the away-from-home route.'}</div>
+    <ol class="steps">
+      <li><div>In <b>Shortcuts</b>, tap <b>+</b>. Name it <b>One Device Link</b>.</div></li>
+      <li><div>Add <b>Text</b> and paste:${copyLine(HOME || AWAY)}</div></li>
+    </ol>`;
+
   openSheet('gestures', 'iPhone shortcuts', `
-    <p class="lede">Two small shortcuts, made once in the <b>Shortcuts</b> app (about 2 minutes). ${VIA_RELAY ? 'They work on any network.' : '<b>Tip:</b> open One Device from the anywhere link first so these also work away from this Wi-Fi.'}</p>
+    <p class="lede">Three small shortcuts, made once in the <b>Shortcuts</b> app (about 3 minutes). Already have <i>Send to Laptop</i> and <i>Laptop Clipboard</i>? Make step 1, then change their first actions as shown.</p>
 
-    <h3 class="sub">1 · Send to Laptop <small>photos, videos, files, links</small></h3>
+    <h3 class="sub">1 · One Device Link <small>picks Wi-Fi or internet by itself</small></h3>
+    ${helper}
+
+    <h3 class="sub">2 · Send to Laptop <small>photos, videos, files, links</small></h3>
     <ol class="steps">
-      <li><div>In <b>Shortcuts</b>, tap <b>+</b>. Name it <b>Send to Laptop</b>.</div></li>
-      <li><div>Tap <b>ⓘ</b> at the bottom and turn on <b>Show in Share Sheet</b>.</div></li>
-      <li><div>Add the action <b>Repeat with Each</b>. It should say <i>Repeat with each item in Shortcut Input</i>.</div></li>
-      <li><div>Add <b>Get Contents of URL</b> (it goes inside the repeat). Tap the URL and paste:${copyLine(SEND)}</div></li>
-      <li><div>Tap <b>›</b> on that action: <b>Method</b> POST, <b>Request Body</b> File, then tap <b>File</b> and choose <b>Repeat Item</b>.</div></li>
+      <li><div>Tap <b>+</b>. Name it <b>Send to Laptop</b>. Tap <b>ⓘ</b> and turn on <b>Show in Share Sheet</b>.</div></li>
+      <li><div>Add <b>Run Shortcut</b> and choose <b>One Device Link</b>. Tap <b>›</b> on it and make sure there is no input.</div></li>
+      <li><div>Add <b>Repeat with Each</b>, set to <i>each item in <b>Shortcut Input</b></i>.</div></li>
+      <li><div>Inside the repeat, add <b>Get Contents of URL</b>. In the URL, insert the variable <b>Shortcut Result</b>, then type right after it:${copyLine('&do=send')}</div></li>
+      <li><div>Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Repeat Item</b>.</div></li>
     </ol>
 
-    <h3 class="sub">2 · Laptop Clipboard <small>text, photos and videos, both ways</small></h3>
+    <h3 class="sub">3 · Laptop Clipboard <small>text, photos and videos, both ways</small></h3>
     <ol class="steps">
-      <li><div>Tap <b>+</b> again. Name it <b>Laptop Clipboard</b>. (Already made one? Open it and change it to this.)</div></li>
-      <li><div>Add <b>Get Clipboard</b>.</div></li>
-      <li><div>Add <b>Get Contents of URL</b> and paste:${copyLine(SYNC)}Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Clipboard</b>.</div></li>
-      <li><div>Add <b>If</b>. It should read <i>If Contents of URL</i>: tap <b>Condition</b> and choose <b>has any value</b>.</div></li>
-      <li><div>Add <b>Copy to Clipboard</b>, then drag it up so it sits <b>between If and Otherwise</b>. Done.</div></li>
+      <li><div>Tap <b>+</b>. Name it <b>Laptop Clipboard</b>.</div></li>
+      <li><div>Add <b>Run Shortcut</b> › <b>One Device Link</b>, then <b>Get Clipboard</b>.</div></li>
+      <li><div>Add <b>Get Contents of URL</b>. URL: the variable <b>Shortcut Result</b> followed by:${copyLine('&do=sync')}Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Clipboard</b>.</div></li>
+      <li><div>Add <b>If</b> <i>Contents of URL</i> <b>has any value</b>, then put <b>Copy to Clipboard</b> between If and Otherwise.</div></li>
     </ol>
-    <div class="note">What you copied on the phone (text, a photo, a video) goes to the laptop's clipboard. What you copied or sent <b>on the laptop</b> comes to the phone's clipboard, ready to paste. No notifications either side.</div>
 
-    <h3 class="sub">3 · Make the clipboard sync by itself</h3>
-    <p class="lede">iPhone doesn't let any app watch the clipboard, so this is the closest to automatic Apple allows: the sync runs, silently, every time you open or leave the apps you copy and paste in.</p>
+    <h3 class="sub">4 · Make the clipboard sync by itself</h3>
     <ol class="steps">
-      <li><div><b>Settings › Apps › Shortcuts › Paste from Other Apps</b>: choose <b>Allow</b>, so it never asks to paste.</div></li>
-      <li><div>In <b>Shortcuts</b>, open the <b>Automation</b> tab, tap <b>+</b>, choose <b>App</b>.</div></li>
-      <li><div>Tap <b>Choose</b> and pick the apps you copy and paste in (WhatsApp, Safari, Chrome, Messages, Notes, Mail, Photos, Telegram…). Tick both <b>Is Opened</b> and <b>Is Closed</b>.</div></li>
-      <li><div>Choose <b>Run Immediately</b> and turn off <b>Notify When Run</b>. Tap <b>Next</b>, then pick <b>Laptop Clipboard</b>.</div></li>
+      <li><div><b>Settings › Apps › Shortcuts › Paste from Other Apps</b>: <b>Allow</b>.</div></li>
+      <li><div><b>Shortcuts › Automation › + › App</b>. Pick only the <b>5 to 8 apps</b> you really copy and paste in (say WhatsApp, Messages, Safari, Notes, Mail). Tick <b>Is Opened</b> and <b>Is Closed</b>.</div></li>
+      <li><div><b>Run Immediately</b>, <b>Notify When Run</b> off, then pick <b>Laptop Clipboard</b>.</div></li>
     </ol>
-    <div class="note">Copy in Safari, switch to WhatsApp: it's already on the laptop. Copy on the laptop, open WhatsApp on the phone: it's ready to paste.</div>
+    <div class="note">Keep the list short. Every app switch runs the sync; with many apps iPhone runs them back to back and starts refusing (<i>"Please wait before trying again"</i>).</div>
 
-    <h3 class="sub">4 · Shortcuts one tap away</h3>
+    <h3 class="sub">5 · Check the Wi-Fi route</h3>
     <ol class="steps">
-      <li><div><b>Photos</b>: select photos or videos › <b>Share</b> › <b>Send to Laptop</b>. Not in the list? Scroll down to <b>Edit Actions</b> and add it.</div></li>
-      <li><div>Want a manual button too? <b>Control Center</b> › <b>+</b> › <b>Add a Control</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>, or the <b>Action Button</b> in Settings.</div></li>
-      <li><div>The first run asks to connect to One Device: tap <b>Always Allow</b>.</div></li>
+      ${L.host ? `<li><div>On this phone, on ${wifi ? `<b>${esc(wifi)}</b>` : 'the same Wi-Fi'}, open in Safari:${copyLine(`http://${L.host}:${L.port}/direct`)}It should say <b>Direct connection works</b>. If iPhone asks to find devices on your <b>local network</b>, tap <b>Allow</b>.</div></li>` : ''}
+      ${HOME_IP ? `<li><div>Doesn't open? Try <code>http://${esc(L.ip)}:${L.port}/direct</code>. If only that works, use this Wi-Fi link in step 1 instead (it may need updating if the router gives the laptop a new address):${copyLine(HOME_IP)}</div></li>` : ''}
+      <li><div>Neither opens? This Wi-Fi blocks devices from seeing each other (common in offices and hotels). Everything still works, through the internet.</div></li>
+      <li><div><b>Photos</b> › Share › <b>Send to Laptop</b>; add a <b>Control Center</b> button for <i>Laptop Clipboard</i> if you like. First run: tap <b>Always Allow</b>.</div></li>
     </ol>
-    <div class="note">These links are your key: keep them private. Lost your phone? <b>Reset pairing</b> on the laptop. Through the internet, one file can be up to 100 MB; on the same Wi-Fi there is no limit.</div>`);
+    <div class="note">These links are your key: keep them private. Lost your phone? <b>Reset pairing</b> on the laptop.</div>`);
 }
 
 async function openSettings() {
