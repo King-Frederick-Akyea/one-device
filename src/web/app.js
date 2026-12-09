@@ -526,7 +526,7 @@ async function openPair() {
 function openGestures() {
   const root = VIA_RELAY ? `${location.origin}${BASE}` : location.origin;
   const LINK = `${root}/api/sc?k=${KEY}&d=${encodeURIComponent(DEVICE.id + '-sc')}&n=${encodeURIComponent(DEVICE.name)}`;
-  const SEND = `${LINK}&do=send`, CLIP = `${LINK}&do=clip&plain=1`;
+  const SEND = `${LINK}&do=send`, SYNC = `${LINK}&do=sync`;
   openSheet('gestures', 'iPhone shortcuts', `
     <p class="lede">Two small shortcuts, made once in the <b>Shortcuts</b> app (about 2 minutes). ${VIA_RELAY ? 'They work on any network.' : '<b>Tip:</b> open One Device from the anywhere link first so these also work away from this Wi-Fi.'}</p>
 
@@ -539,20 +539,30 @@ function openGestures() {
       <li><div>Tap <b>›</b> on that action: <b>Method</b> POST, <b>Request Body</b> File, then tap <b>File</b> and choose <b>Repeat Item</b>.</div></li>
     </ol>
 
-    <h3 class="sub">2 · Laptop Clipboard <small>one press, both directions</small></h3>
+    <h3 class="sub">2 · Laptop Clipboard <small>text, photos and videos, both ways</small></h3>
     <ol class="steps">
-      <li><div>Tap <b>+</b> again. Name it <b>Laptop Clipboard</b>.</div></li>
+      <li><div>Tap <b>+</b> again. Name it <b>Laptop Clipboard</b>. (Already made one? Open it and change it to this.)</div></li>
       <li><div>Add <b>Get Clipboard</b>.</div></li>
-      <li><div>Add <b>Get Contents of URL</b> and paste:${copyLine(CLIP)}Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Clipboard</b>.</div></li>
-      <li><div>Add <b>Copy to Clipboard</b>. Done.</div></li>
+      <li><div>Add <b>Get Contents of URL</b> and paste:${copyLine(SYNC)}Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Clipboard</b>.</div></li>
+      <li><div>Add <b>If</b>. It should read <i>If Contents of URL</i>: tap <b>Condition</b> and choose <b>has any value</b>.</div></li>
+      <li><div>Add <b>Copy to Clipboard</b>, then drag it up so it sits <b>between If and Otherwise</b>. Done.</div></li>
     </ol>
-    <div class="note">Whatever you copied on the phone goes to the laptop. If you copied something newer <b>on the laptop</b>, it comes to the phone instead. Copied images work too.</div>
+    <div class="note">What you copied on the phone (text, a photo, a video) goes to the laptop's clipboard. What you copied or sent <b>on the laptop</b> comes to the phone's clipboard, ready to paste. No notifications either side.</div>
 
-    <h3 class="sub">3 · Put them one tap away</h3>
+    <h3 class="sub">3 · Make the clipboard sync by itself</h3>
+    <p class="lede">iPhone doesn't let any app watch the clipboard, so this is the closest to automatic Apple allows: the sync runs, silently, every time you open or leave the apps you copy and paste in.</p>
     <ol class="steps">
-      <li><div><b>Control Center</b>: swipe down from the top right, tap <b>+</b> › <b>Add a Control</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>.</div></li>
-      <li><div><b>Action Button</b> (iPhone 15 Pro and later): <b>Settings › Action Button</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>.</div></li>
+      <li><div><b>Settings › Apps › Shortcuts › Paste from Other Apps</b>: choose <b>Allow</b>, so it never asks to paste.</div></li>
+      <li><div>In <b>Shortcuts</b>, open the <b>Automation</b> tab, tap <b>+</b>, choose <b>App</b>.</div></li>
+      <li><div>Tap <b>Choose</b> and pick the apps you copy and paste in (WhatsApp, Safari, Chrome, Messages, Notes, Mail, Photos, Telegram…). Tick both <b>Is Opened</b> and <b>Is Closed</b>.</div></li>
+      <li><div>Choose <b>Run Immediately</b> and turn off <b>Notify When Run</b>. Tap <b>Next</b>, then pick <b>Laptop Clipboard</b>.</div></li>
+    </ol>
+    <div class="note">Copy in Safari, switch to WhatsApp: it's already on the laptop. Copy on the laptop, open WhatsApp on the phone: it's ready to paste.</div>
+
+    <h3 class="sub">4 · Shortcuts one tap away</h3>
+    <ol class="steps">
       <li><div><b>Photos</b>: select photos or videos › <b>Share</b> › <b>Send to Laptop</b>. Not in the list? Scroll down to <b>Edit Actions</b> and add it.</div></li>
+      <li><div>Want a manual button too? <b>Control Center</b> › <b>+</b> › <b>Add a Control</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>, or the <b>Action Button</b> in Settings.</div></li>
       <li><div>The first run asks to connect to One Device: tap <b>Always Allow</b>.</div></li>
     </ol>
     <div class="note">These links are your key: keep them private. Lost your phone? <b>Reset pairing</b> on the laptop. Through the internet, one file can be up to 100 MB; on the same Wi-Fi there is no limit.</div>`);
@@ -578,7 +588,8 @@ async function openSettings() {
     <div class="setting"><div><b>Received files go to</b><small id="set-dir">${esc(s.saveDir)}</small></div><button class="btn soft small" id="set-pick" type="button">Change</button></div>
     ${row('syncClipboard', 'Sync clipboard automatically', 'Text you copy on this laptop appears on your phone')}
     ${row('syncImages', 'Include copied images', 'Screenshots and copied pictures sync too')}
-    ${row('copyIncomingImages', 'Paste-ready photos', 'Photos from your phone also land on the clipboard')}
+    ${row('copyIncomingImages', 'Phone files on the clipboard', 'Photos, videos and files from your phone are ready to paste (Ctrl+V)')}
+    ${row('syncFiles', 'Copied files go to your phone', 'Ctrl+C on files in File Explorer sends them to the phone')}
     ${row('openAtLogin', 'Start with this computer', 'Runs quietly in the tray')}
     <div class="setting"><div><b>Any-network relay</b><small><span class="badge inline ${relayStatus === 'online' ? 'ok' : ''}"><i></i>${RELAY_LABEL[relayStatus]}</span></small><input class="field" id="set-relay" placeholder="https://one-device.you.workers.dev" value="${esc(s.relayUrl || '')}" spellcheck="false"></div></div>
     <div class="setting"><div><b>Reset pairing</b><small>Disconnects every phone. You'll scan the code again.</small></div><button class="btn ghost small" id="set-reset" type="button">Reset</button></div>`);

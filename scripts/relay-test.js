@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex').slice(0, 16);
 
-module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatus }) {
+module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatus, startWatcher, C }) {
   fs.mkdirSync(outDir, { recursive: true });
   const log = [];
   const ok = (name, pass, extra = '') => { const l = `${pass ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`; log.push(l); console.log('[test]', l); };
@@ -16,6 +16,80 @@ module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatu
   const R = `${relay}/r/${hub.room.id}`;
   for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
   ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
+
+  // OD_TEST=sync: the automatic clipboard (Laptop Clipboard shortcut run by an iPhone Automation), both ways,
+  // with the real laptop clipboard and watcher. Uses the system clipboard: close the installed app first.
+  if (process.env.OD_TEST === 'sync') {
+    await startWatcher();
+    const SYNC = `${R}/api/sc?k=${hub.key}&d=phone-sync&n=iPhone&do=sync`;
+    const sync = async (body) => {
+      const r = await fetch(SYNC, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } });
+      return { status: r.status, type: r.headers.get('content-type') || '', buf: Buffer.from(await r.arrayBuffer()) };
+    };
+    const phoneItems = () => hub.state.history.filter((i) => i.fromType === 'phone').length;
+    const laptopItems = () => hub.state.history.filter((i) => i.fromType === 'laptop').length;
+    const ftyp = (brand, size) => { const b = crypto.randomBytes(size); b.writeUInt32BE(24, 0); b.write('ftyp' + brand, 4, 'latin1'); return b; };
+    const pngA = require('../src/main/icon').mark(96), pngB = require('../src/main/icon').mark(128, { mono: true });
+    const dir = path.join(outDir, 'laptop-files'); fs.mkdirSync(dir, { recursive: true });
+
+    let r = await sync('whatever was on the phone');
+    ok('first sync only takes note', r.status === 200 && r.buf.length === 0 && phoneItems() === 0);
+    r = await sync('phone copy A');
+    await wait(1500);
+    ok('phone text goes to the laptop, reply empty', r.buf.length === 0 && phoneItems() === 1 && (await C.readText()) === 'phone copy A');
+    ok('…and is a silent clipboard item', hub.state.history[0].clip === true);
+    r = await sync('phone copy A');
+    ok('same text again: nothing new', r.buf.length === 0 && phoneItems() === 1);
+    await wait(1200);
+    ok('laptop watcher does not echo the phone text back', laptopItems() === 0, String(laptopItems()));
+
+    await C.writeText('laptop copy B'); await wait(1500);
+    ok('laptop copy is picked up by the watcher', hub.state.history[0]?.text === 'laptop copy B');
+    r = await sync('phone copy A');
+    ok('phone gets the newer laptop text', r.buf.toString() === 'laptop copy B', r.buf.toString());
+    r = await sync('laptop copy B');
+    ok('after copying it, nothing more to do', r.buf.length === 0);
+
+    // Laptop sends a photo (right-click, drag, Ctrl+C): it comes to the phone's clipboard.
+    const photo = path.join(dir, 'Holiday.png'); fs.writeFileSync(photo, pngA);
+    hub.shareLaptopPaths([photo]);
+    r = await sync('laptop copy B');
+    ok('phone gets the laptop photo, as an image', r.buf.equals(pngA) && /image\/png/.test(r.type), r.type);
+    r = await sync(Buffer.concat([pngA.subarray(0, 64), crypto.randomBytes(500)])); // iPhone may re-encode it
+    ok('the photo coming back from the phone is not taken as new', r.buf.length === 0 && phoneItems() === 1);
+
+    // Phone copies a new photo: lands on the laptop clipboard as a file and a picture, silently.
+    const before = phoneItems();
+    r = await sync(pngB);
+    await wait(2500);
+    const got = hub.state.history[0];
+    ok('phone photo goes to the laptop', r.buf.length === 0 && phoneItems() === before + 1 && /^Clipboard photo .*\.png$/.test(got.name) && got.clip, got.name);
+    const files = C.pathsOf(await C.readFileList());
+    ok('…on the laptop clipboard as a file (paste into a folder or chat)', files.length === 1 && files[0] === got.path, files.join(','));
+    ok('…and as a picture (paste into a document)', await C.hasImage());
+    await wait(1500);
+    ok('laptop watcher does not echo the phone photo back', laptopItems() === 2, String(laptopItems()));
+    r = await sync(pngB);
+    ok('same photo again: not sent twice', r.buf.length === 0 && phoneItems() === before + 1);
+
+    // Phone copies a video.
+    r = await sync(ftyp('qt  ', 300000));
+    await wait(2500);
+    ok('phone video goes to the laptop clipboard as a file', /^Clipboard video .*\.mov$/.test(hub.state.history[0].name) && C.pathsOf(await C.readFileList())[0] === hub.state.history[0].path, hub.state.history[0].name);
+
+    // Ctrl+C on files in File Explorer: they go to the phone; the newest comes to the phone's clipboard.
+    const v1 = path.join(dir, 'Clip one.mov'), v2 = path.join(dir, 'Clip two.mov');
+    fs.writeFileSync(v1, ftyp('qt  ', 4000)); fs.writeFileSync(v2, ftyp('qt  ', 5000));
+    await C.writeFiles([v1, v2]); await wait(2000);
+    const shared = hub.state.history.slice(0, 2).map((i) => i.name).sort().join(', ');
+    ok('Ctrl+C on files shares them with the phone', shared === 'Clip one.mov, Clip two.mov', shared);
+    r = await sync('laptop copy B');
+    ok('phone gets the newest copied file on its clipboard', r.buf.length === 5000, String(r.buf.length));
+    await wait(1500);
+    ok('copying the same files is not shared twice', hub.state.history.filter((i) => /^Clip (one|two)/.test(i.name)).length === 2);
+    await C.writeText('');
+    return app.exit(0);
+  }
 
   // OD_TEST=shortcut: exactly what the iPhone shortcuts send (no useful content type, name in x-name-hint).
   if (process.env.OD_TEST === 'shortcut') {

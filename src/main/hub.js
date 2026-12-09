@@ -187,14 +187,18 @@ class Hub {
     if (it.path && it.path.startsWith(this.outbox)) fs.unlink(it.path, () => {});
   }
   latestLaptopText() { return this.state.history.find((i) => i.kind === 'text' && i.fromType === 'laptop'); }
+  /** Newest thing the laptop copied or sent: text, or a file that still exists. */
+  latestLaptopItem() {
+    return this.state.history.find((i) => i.fromType === 'laptop' && (i.kind === 'text' || (i.kind === 'file' && i.path && fs.existsSync(i.path))));
+  }
 
-  /** Laptop shares files by path (drag-drop, Send To, tray). No copy is made, so big videos are instant. */
-  shareLaptopPaths(paths) {
+  /** Laptop shares files by path (drag-drop, Send To, tray, Ctrl+C). No copy is made, so big videos are instant. */
+  shareLaptopPaths(paths, extra = {}) {
     const items = [];
     for (const p of paths) {
       let st; try { st = fs.statSync(p); } catch { continue; }
       if (!st.isFile()) continue;
-      items.push(this.addItem({ kind: 'file', fromType: 'laptop', from: 'This laptop', name: path.basename(p), size: st.size, mime: mimeOf(p), path: p }));
+      items.push(this.addItem({ kind: 'file', fromType: 'laptop', from: 'This laptop', name: path.basename(p), size: st.size, mime: mimeOf(p), path: p, ...extra }));
     }
     return items;
   }
@@ -249,6 +253,61 @@ class Hub {
   }
 
   _authed(req, url) { return this.checkKey(req.headers['x-key'] || url.searchParams.get('k')); }
+  /**
+   * do=sync: the automatic clipboard (the Laptop Clipboard shortcut, run by an iPhone Automation whenever an app
+   * opens or closes). The phone sends whatever its clipboard holds: text, a photo or a video.
+   * Reply body = what the phone should copy (the laptop's newer text, photo or video), or empty for "nothing to do".
+   * Silent on both sides: it's a clipboard, not a message.
+   */
+  async _sync(req, res, url, dev, head, isText) {
+    const empty = () => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end(''); };
+    const first = !this.lastSeen[dev.id];
+    const seen = (this.lastSeen[dev.id] ||= { text: null, seq: this.clock, media: null, echo: false });
+    const latest = this.latestLaptopItem();
+    const latestText = latest?.kind === 'text' ? latest.text : null;
+
+    if (isText) {
+      const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
+      seen.echo = false;
+      if (first) { seen.text = text; return empty(); } // first contact (new shortcut or laptop restart): just take note
+      if (text.trim() && text !== seen.text && text !== latestText) {
+        seen.text = text;
+        const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text, clip: true });
+        seen.seq = this.clock;
+        Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
+        return empty();
+      }
+    } else if (head.length) {
+      // A copied photo or video. One we already have is recognised from its size and first bytes, and the rest
+      // of it is not waited for.
+      const id = `${req.headers['content-length'] || '?'}:${crypto.createHash('sha1').update(head).digest('hex')}`;
+      if (first || seen.echo) { seen.echo = false; seen.media = id; } // baseline, or the file we just handed over
+      if (id !== seen.media) {
+        seen.media = id;
+        req.headers['x-od-clip'] = '1';
+        req.headers['x-od-reply'] = 'empty';
+        url.searchParams.set('name', shortcutFileName('', sniff(head) || '', true));
+        seen.seq = this.clock + 1; // the phone's copy becomes the newest thing
+        return this._receiveFile(req, res, url);
+      }
+      req.resume();
+    } else if (first) {
+      return empty();
+    }
+
+    if (latest && latest.seq > seen.seq) {
+      seen.seq = this.clock;
+      if (latest.kind === 'text') {
+        seen.text = latest.text;
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        return res.end(latest.text);
+      }
+      seen.echo = true; // the phone will send this file back on its next sync: not a new copy
+      return this._sendFile(latest, req, res);
+    }
+    return empty();
+  }
+
   // One clipboard gesture: the phone sends what it holds. Whichever side changed most recently wins:
   // a new phone copy goes to the laptop; otherwise a newer laptop copy comes back to the phone.
   _clipTap(dev, text) {
@@ -257,7 +316,7 @@ class Hub {
     const mark = (t) => { this.lastSeen[dev.id] = { text: t, seq: this.clock }; };
     if (text.trim() && text !== seen.text && text !== latest?.text) {
       mark(text);
-      const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text });
+      const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text, clip: true });
       Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
       return { action: 'sent', text, message: 'Clipboard sent to your laptop' };
     }
@@ -333,6 +392,8 @@ class Hub {
       // plain=1: the reply is exactly what the phone's clipboard should hold afterwards, so a hand-built
       // shortcut is just Get Clipboard › Get Contents of URL › Copy to Clipboard (no If needed).
       const plain = url.searchParams.has('plain');
+      if (url.searchParams.get('do') === 'sync') return this._sync(req, res, url, dev, head, isText);
+      if (url.searchParams.get('do') === 'clip') req.headers['x-od-clip'] = '1';
       if (url.searchParams.get('do') === 'clip' && isText) {
         const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
         const r = this._clipTap(dev, text);
@@ -466,9 +527,10 @@ class Hub {
 
     this.uploads.delete(id);
     fs.renameSync(up.tmp, up.finalPath);
-    const item = this.addItem({ id, kind: 'file', fromType, from, deviceId: dev.id, name: up.name, size: up.received, mime: mimeOf(up.name), path: up.finalPath });
+    const item = this.addItem({ id, kind: 'file', fromType, from, deviceId: dev.id, name: up.name, size: up.received, mime: mimeOf(up.name), path: up.finalPath, ...(req.headers['x-od-clip'] ? { clip: true } : {}) });
     if (!laptop) Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
     if (req.headers['x-od-reply'] === 'echo') return this._sendFile(item, req, res); // copied image stays on the phone clipboard
+    if (req.headers['x-od-reply'] === 'empty') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(''); }
     return json(res, { ok: true, action: 'sent', id: item.id, name: up.name, message: `${up.name} sent to your laptop` });
   }
 

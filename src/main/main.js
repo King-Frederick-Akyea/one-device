@@ -41,7 +41,8 @@ function loadSettings() {
     saveDir: path.join(app.getPath('downloads'), 'One Device'),
     syncClipboard: true,
     syncImages: true,
-    copyIncomingImages: true,
+    copyIncomingImages: true, // received photos, videos and files land on the clipboard, ready to paste
+    syncFiles: true,          // files copied in the file manager (Ctrl+C) go to the phone
     openAtLogin: false,
     relayUrl: DEFAULT_RELAY,
     ...s,
@@ -53,13 +54,24 @@ function saveSettings() { fs.writeFileSync(settingsFile(), JSON.stringify(settin
 
 // ---------- clipboard watcher (laptop -> phones, automatic) ----------
 // Copies flagged as sensitive (password managers) are never synced.
-const clip = { text: '', imgSig: '', writtenText: null, writtenImgSig: null, busy: false, lastImgCheck: 0 };
+const clip = { text: '', imgSig: '', files: '', writtenText: null, writtenImgSig: null, writtenFiles: null, busy: false, lastImgCheck: 0 };
 
 async function setClipText(t) { clip.writtenText = clip.text = t; await C.writeText(t); }
 async function setClipImage(src) {
   const png = await C.writeImage(src);
   if (png) clip.writtenImgSig = clip.imgSig = C.fingerprint(png);
   return !!png;
+}
+// A received file goes on the clipboard as a file (Ctrl+V into a folder, chat or email), and a photo also as a
+// picture (Ctrl+V into a document). What we write is remembered, so the watcher doesn't send it back.
+async function setClipFile(item) {
+  const isImage = /^image\/(png|jpeg|gif|bmp)/.test(item.mime || '');
+  const ok = await C.writeFiles([item.path], process.platform === 'win32' && isImage ? item.path : null);
+  if (!ok && isImage) return setClipImage(item.path);
+  clip.files = clip.writtenFiles = await C.readFileList();
+  clip.text = clip.writtenText = await C.readText();
+  if (await C.hasImage()) clip.imgSig = clip.writtenImgSig = C.fingerprint(await C.readImagePNG());
+  return ok;
 }
 async function pollClipboard() {
   const text = await C.readText();
@@ -68,6 +80,19 @@ async function pollClipboard() {
     if (text === clip.writtenText || !text.trim() || text.length > 1_000_000 || await C.isSensitive()) return;
     hub.addItem({ kind: 'text', fromType: 'laptop', from: 'This laptop', text });
     return;
+  }
+  // Files copied in File Explorer / Finder (Ctrl+C): shared with the phone. Nothing is copied or uploaded;
+  // the phone fetches a file only when it asks for it.
+  if (settings.syncFiles) {
+    const list = await C.readFileList();
+    if (list !== clip.files) {
+      clip.files = list;
+      if (list && list !== clip.writtenFiles) {
+        const paths = C.pathsOf(list).filter((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }).slice(0, 30);
+        if (paths.length) hub.shareLaptopPaths(paths, { clip: true });
+      }
+    }
+    if (list) return; // copied files: any picture preview that comes with them is not a separate copy
   }
   // Images are checked less often: reading one means encoding a PNG.
   if (!settings.syncImages || text || Date.now() - clip.lastImgCheck < 1200 || !(await C.hasImage())) return;
@@ -86,6 +111,7 @@ async function pollClipboard() {
 async function startClipboardWatcher() {
   clip.text = await C.readText();
   clip.imgSig = C.fingerprint(await C.readImagePNG());
+  clip.files = await C.readFileList();
   setInterval(async () => {
     if (!settings.syncClipboard || clip.busy) return;
     clip.busy = true;
@@ -97,16 +123,18 @@ async function startClipboardWatcher() {
 async function onIncoming(item) {
   try { await deliver(item); } catch (e) { console.warn('deliver failed', e); }
 }
+// Clipboard syncs (item.clip) are silent: the clipboard just changes, like copying on this laptop.
+// Things you deliberately share get one notification.
 async function deliver(item) {
   if (item.kind === 'text') {
     await setClipText(item.text);
-    notify(`Copied from ${item.from}`, item.text.length > 140 ? item.text.slice(0, 140) + '…' : item.text);
+    if (!item.clip) notify(`Copied from ${item.from}`, item.text.length > 140 ? item.text.slice(0, 140) + '…' : item.text);
     return;
   }
-  const isImage = /^image\/(png|jpeg|gif|bmp|webp)/.test(item.mime || '');
-  if (isImage && settings.copyIncomingImages) await setClipImage(item.path);
-  const kind = isImage ? 'Photo' : /^video\//.test(item.mime) ? 'Video' : 'File';
-  notify(`${kind} from ${item.from}`, `${item.name} saved to ${path.basename(path.dirname(item.path))}${isImage && settings.copyIncomingImages ? ', and copied, ready to paste' : ''}`, () => shell.showItemInFolder(item.path), item.path);
+  const onClip = settings.copyIncomingImages && await setClipFile(item);
+  if (item.clip) return;
+  const kind = /^image\//.test(item.mime || '') ? 'Photo' : /^video\//.test(item.mime || '') ? 'Video' : 'File';
+  notify(`${kind} from ${item.from}`, `${item.name}${onClip ? ' is on your clipboard, ready to paste' : ` saved to ${path.basename(path.dirname(item.path))}`}`, () => shell.showItemInFolder(item.path), item.path);
 }
 
 function notify(title, body, onClick, imagePath) {
@@ -174,6 +202,15 @@ function ensureSendTo() {
       description: 'Send to your phone with One Device', icon: process.execPath, iconIndex: 0,
     });
   } catch (e) { console.warn('SendTo link failed', e.message); }
+  // Right-click > "Send to phone", directly in the menu (no Send to submenu). Current user only; the
+  // uninstaller removes it (build/installer.nsh). On Windows 11 it sits under "Show more options".
+  if (!app.isPackaged) return;
+  const key = 'HKCU\\Software\\Classes\\*\\shell\\OneDevice';
+  const reg = (args) => require('child_process').execFile('reg.exe', ['add', ...args, '/f'], { windowsHide: true }, () => {});
+  reg([key, '/ve', '/d', 'Send to phone']);
+  reg([key, '/v', 'Icon', '/d', `"${process.execPath}",0`]);
+  reg([key, '/v', 'MultiSelectModel', '/d', 'Player']);
+  reg([`${key}\\command`, '/ve', '/d', `"${process.execPath}" --send "%1"`]);
 }
 function filesFromArgv(argv) {
   const i = argv.indexOf('--send');
@@ -296,7 +333,7 @@ app.whenReady().then(async () => {
     win.once('ready-to-show', () => {
       showWindow();
       if (app.isPackaged) return; // test harness scripts are not shipped
-      if (process.env.OD_RELAY) require('../../scripts/relay-test')({ hub, win, outDir: SHOT, relay: settings.relayUrl, tunnelStatus: () => tunnel?.status });
+      if (process.env.OD_RELAY) require('../../scripts/relay-test')({ hub, win, outDir: SHOT, relay: settings.relayUrl, tunnelStatus: () => tunnel?.status, startWatcher: startClipboardWatcher, C });
       else require('../../scripts/shot')({ hub, win, outDir: SHOT });
     });
     return;
@@ -313,8 +350,18 @@ app.whenReady().then(async () => {
 
 app.on('second-instance', (_e, argv) => {
   const files = filesFromArgv(argv);
-  if (files.length) { hub.shareLaptopPaths(files); notify('Sent to phone', files.length === 1 ? path.basename(files[0]) : `${files.length} files`); }
+  if (files.length) { hub.shareLaptopPaths(files); sentNotice(files); }
   else showWindow();
 });
+// Right-clicking 10 files starts 10 commands: one notification for the batch.
+let sentBatch = [], sentTimer = 0;
+function sentNotice(files) {
+  sentBatch.push(...files);
+  clearTimeout(sentTimer);
+  sentTimer = setTimeout(() => {
+    notify('Sent to phone', sentBatch.length === 1 ? path.basename(sentBatch[0]) : `${sentBatch.length} files`);
+    sentBatch = [];
+  }, 800);
+}
 app.on('window-all-closed', (e) => e.preventDefault?.());
 app.on('will-quit', () => { globalShortcut.unregisterAll(); tunnel?.stop(); hub?.stop(); });

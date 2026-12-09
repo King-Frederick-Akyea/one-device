@@ -44,4 +44,54 @@ function fingerprint(buf) {
   return `${buf.length}:${h >>> 0}`;
 }
 
-module.exports = { readText, writeText, hasImage, readImagePNG, writeImage, isSensitive, fingerprint };
+// ---------- files on the clipboard (paste into a folder, chat or email; Ctrl+C on files in the file manager) ----------
+const { execFile } = require('child_process');
+const run = (cmd, args, env) => new Promise((resolve) => {
+  execFile(cmd, args, { env: { ...process.env, ...env }, windowsHide: true, timeout: 15000, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? null : String(stdout)));
+});
+const PS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-Command'];
+
+/** The copied-files list as text (file:// URIs, one per line), or '' (cheap: no process is spawned). */
+async function readFileList() {
+  try {
+    if (!(await clipboard.has('text/uri-list'))) return '';
+    for (const item of await clipboard.read()) {
+      if (!item.types.includes('text/uri-list')) continue;
+      return (await (await item.getType('text/uri-list')).text()).trim();
+    }
+  } catch {}
+  return '';
+}
+/** Local paths from a file list. */
+function pathsOf(list) {
+  const { fileURLToPath } = require('url');
+  return list.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('file:')).map((l) => { try { return fileURLToPath(l); } catch { return null; } }).filter(Boolean);
+}
+/**
+ * Put files on the clipboard, so Ctrl+V pastes them into a folder, a chat or an email.
+ * `imagePath` (Windows): also put the picture itself on, so it pastes into documents and image editors too.
+ */
+async function writeFiles(paths, imagePath) {
+  if (process.platform === 'win32') {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms, System.Drawing',
+      '$c = New-Object System.Collections.Specialized.StringCollection',
+      'foreach ($x in ($env:OD_PATHS | ConvertFrom-Json)) { [void]$c.Add($x) }',
+      '$d = New-Object System.Windows.Forms.DataObject',
+      '$d.SetFileDropList($c)',
+      'if ($env:OD_IMAGE) { try { $d.SetImage([System.Drawing.Image]::FromFile($env:OD_IMAGE)) } catch {} }',
+      '[System.Windows.Forms.Clipboard]::SetDataObject($d, $true)',
+    ].join('; ');
+    return (await run('powershell.exe', [...PS, script], { OD_PATHS: JSON.stringify(paths), OD_IMAGE: imagePath || '' })) !== null;
+  }
+  if (process.platform === 'darwin') {
+    return (await run('osascript', ['-e', 'on run argv', '-e', 'set the clipboard to (POSIX file (item 1 of argv))', '-e', 'end run', paths[0]])) !== null;
+  }
+  return new Promise((resolve) => {
+    const p = require('child_process').spawn('xclip', ['-selection', 'clipboard', '-t', 'text/uri-list'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    p.on('error', () => resolve(false)); p.on('close', (c) => resolve(c === 0));
+    p.stdin.end(paths.map((x) => 'file://' + encodeURI(x)).join('\n'));
+  });
+}
+
+module.exports = { readText, writeText, hasImage, readImagePNG, writeImage, isSensitive, fingerprint, readFileList, pathsOf, writeFiles };
