@@ -17,6 +17,60 @@ const MIME = {
   '.json': 'application/json', '.zip': 'application/zip', '.webmanifest': 'application/manifest+json',
 };
 const EXT_OF = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/heic': '.heic', 'image/heif': '.heif', 'image/gif': '.gif', 'image/webp': '.webp', 'video/quicktime': '.mov', 'video/mp4': '.mp4', 'application/pdf': '.pdf', 'audio/x-m4a': '.m4a', 'audio/mpeg': '.mp3' };
+// What a file really is, from its first bytes (iPhone Shortcuts often send no useful content type).
+function sniff(b) {
+  const s = (o, t) => b.subarray(o, o + t.length).toString('latin1') === t;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return '.jpg';
+  if (b[0] === 0x89 && s(1, 'PNG')) return '.png';
+  if (s(0, 'GIF8')) return '.gif';
+  if (s(0, 'RIFF') && s(8, 'WEBP')) return '.webp';
+  if (s(0, '%PDF')) return '.pdf';
+  if (s(4, 'ftyp')) {
+    const brand = b.subarray(8, 12).toString('latin1');
+    if (/^(heic|heix|hevc|heim|heis|mif1|msf1)$/.test(brand)) return '.heic';
+    if (brand === 'qt  ') return '.mov';
+    if (/^M4A/.test(brand)) return '.m4a';
+    return '.mp4';
+  }
+  if (b[0] === 0x50 && b[1] === 0x4b && b[2] === 3 && b[3] === 4) return '.zip';
+  if (s(0, 'ID3') || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && b.length > 2 && b[2] !== 0xff)) return '.mp3';
+  return null;
+}
+const looksText = (b) => b.length > 0 && !b.includes(0) && !b.toString('utf8').includes('\uFFFD');
+// Read the first chunk of a request body without consuming it.
+function peek(req) {
+  return new Promise((resolve) => {
+    const done = (c) => { req.removeListener('data', onData); req.removeListener('end', onEnd); resolve(c); };
+    const onData = (c) => { req.pause(); req.unshift(c); done(c); };
+    const onEnd = () => done(Buffer.alloc(0));
+    req.on('data', onData); req.once('end', onEnd);
+  });
+}
+const cleanName = (n) => String(n || '').replace(/[\/:*?"<>|\x00-\x1f]/g, '').replace(/^\.+/, '').trim().slice(0, 120);
+
+// Name for a file sent by a shortcut: the iPhone's own name (IMG_1234.HEIC) when known, with its real extension;
+// otherwise "Photo 2026-12-09 20.15.04.heic". `real` is the extension found from the file's bytes (".heic") or ''.
+function shortcutFileName(hint, real, clip) {
+  let name = cleanName(hint).replace(/\.+$/, '');
+  if (!/[^.]\.[a-z0-9]{1,5}$/i.test(name) && !/^[^.]{2,}$/.test(name)) name = '';
+  if (name && real) {
+    const ext = (name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || '').toLowerCase();
+    const IMG = /^(jpe?g|png|heic|heif|gif|webp)$/;
+    // No extension: add the real one. An image labelled as another image type (iPhone converted HEIC to JPEG): fix it.
+    // Anything else keeps its own extension (a .docx is a zip inside, a .m4v is an mp4).
+    if (!ext) name += real;
+    else if (IMG.test(ext) && IMG.test(real.slice(1)) && !(real === '.jpg' && /^jpe?g$/.test(ext)) && !(real === '.heic' && /^hei[cf]$/.test(ext)) && ext !== real.slice(1)) {
+      name = name.replace(/\.[a-z0-9]{1,5}$/i, '') + real;
+    }
+  }
+  if (!name) {
+    const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ').replace(/:/g, '.');
+    const kind = /\.(jpg|png|gif|webp|heic)$/.test(real) ? 'Photo' : /\.(mov|mp4)$/.test(real) ? 'Video' : 'File';
+    name = `${clip ? 'Clipboard ' + kind.toLowerCase() : kind} ${stamp}${real}`;
+  }
+  return name;
+}
+
 const mimeOf = (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
 const HISTORY_MAX = 400;
 
@@ -195,10 +249,31 @@ class Hub {
   }
 
   _authed(req, url) { return this.checkKey(req.headers['x-key'] || url.searchParams.get('k')); }
+  // One clipboard gesture: the phone sends what it holds. Whichever side changed most recently wins:
+  // a new phone copy goes to the laptop; otherwise a newer laptop copy comes back to the phone.
+  _clipTap(dev, text) {
+    const latest = this.latestLaptopText();
+    const seen = this.lastSeen[dev.id] || { text: null, seq: 0 };
+    const mark = (t) => { this.lastSeen[dev.id] = { text: t, seq: this.clock }; };
+    if (text.trim() && text !== seen.text && text !== latest?.text) {
+      mark(text);
+      const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text });
+      Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
+      return { action: 'sent', text, message: 'Clipboard sent to your laptop' };
+    }
+    if (latest && latest.text !== text && latest.seq > seen.seq) {
+      mark(latest.text);
+      return { action: 'received', text: latest.text, message: 'Copied from your laptop' };
+    }
+    mark(text);
+    return { action: 'none', text: '', message: 'Already the same on both' };
+  }
+
   _device(req) {
     const h = (n) => { try { return decodeURIComponent(req.headers[n] || ''); } catch { return ''; } };
-    const name = h('x-device-name') || (/iPhone|iPad/.test(req.headers['user-agent'] || '') ? 'iPhone' : 'Phone');
-    return { id: h('x-device-id') || name, name };
+    const q = new URL(req.url, 'http://x').searchParams; // Shortcuts can't set these headers, so the link carries them
+    const name = h('x-device-name') || q.get('n') || (/iPhone|iPad/.test(req.headers['user-agent'] || '') ? 'iPhone' : 'Phone');
+    return { id: h('x-device-id') || q.get('d') || name, name };
   }
 
   async _handle(req, res) {
@@ -245,22 +320,46 @@ class Hub {
     // a new phone copy goes to the laptop; otherwise a newer laptop copy comes back.
     if (p === '/api/tap' && req.method === 'POST') {
       const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
+      return json(res, this._clipTap(this._device(req), text));
+    }
+
+    // POST /api/sc?do=send|clip: the iPhone shortcuts. Decides text vs file from the bytes themselves.
+    if (p === '/api/sc' && req.method === 'POST') {
+      const head = await peek(req);
+      const ext = sniff(head);
+      const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const isText = !ext && looksText(head) && !(ct.startsWith('image/') || ct.startsWith('video/'));
       const dev = this._device(req);
-      const latest = this.latestLaptopText();
-      const seen = this.lastSeen[dev.id] || { text: null, seq: 0 };
-      const mark = (t) => { this.lastSeen[dev.id] = { text: t, seq: this.clock }; };
-      if (text.trim() && text !== seen.text && text !== latest?.text) {
-        mark(text);
+      // plain=1: the reply is exactly what the phone's clipboard should hold afterwards, so a hand-built
+      // shortcut is just Get Clipboard › Get Contents of URL › Copy to Clipboard (no If needed).
+      const plain = url.searchParams.has('plain');
+      if (url.searchParams.get('do') === 'clip' && isText) {
+        const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
+        const r = this._clipTap(dev, text);
+        if (!plain) return json(res, r);
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-od-message': encodeURIComponent(r.message) });
+        return res.end(r.action === 'received' ? r.text : text);
+      }
+      if (isText) {
+        const text = (await readBody(req, 8 * 1024 * 1024)).toString('utf8');
+        if (!text.trim()) return json(res, { ok: false, message: 'Nothing to send' }, 400);
         const item = this.addItem({ kind: 'text', fromType: 'phone', from: dev.name, deviceId: dev.id, text });
+        this.lastSeen[dev.id] = { text, seq: this.clock };
         Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
-        return json(res, { action: 'sent', text, message: 'Sent to laptop' });
+        return json(res, { ok: true, action: 'sent', message: 'Text sent to your laptop' });
       }
-      if (latest && latest.text !== text && latest.seq > seen.seq) {
-        mark(latest.text);
-        return json(res, { action: 'received', text: latest.text, message: 'Copied from laptop' });
+      if (!head.length) {
+        if (plain) { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end(''); }
+        return json(res, { ok: false, action: 'none', message: 'Your clipboard is empty' });
       }
-      mark(text);
-      return json(res, { action: 'none', text: '', message: 'Already in sync' });
+      // A file: keep the iPhone's own name (IMG_1234.HEIC) when the shortcut passes it, with the real extension.
+      let hint = '';
+      try { hint = decodeURIComponent(req.headers['x-name-hint'] || ''); } catch {}
+      const real = ext || EXT_OF[ct] || '';
+      const name = shortcutFileName(hint, real, url.searchParams.get('do') === 'clip');
+      url.searchParams.set('name', name);
+      req.headers['x-od-reply'] = url.searchParams.get('do') === 'clip' && plain ? 'echo' : 'json';
+      return this._receiveFile(req, res, url);
     }
 
     // POST /api/send: one URL for iPhone Shortcuts. Text and links land on the clipboard; anything else is saved as a file.
@@ -369,7 +468,8 @@ class Hub {
     fs.renameSync(up.tmp, up.finalPath);
     const item = this.addItem({ id, kind: 'file', fromType, from, deviceId: dev.id, name: up.name, size: up.received, mime: mimeOf(up.name), path: up.finalPath });
     if (!laptop) Promise.resolve().then(() => this.onIncoming(item)).catch(() => {});
-    return json(res, { ok: true, id: item.id, name: up.name, message: `${up.name} sent to laptop` });
+    if (req.headers['x-od-reply'] === 'echo') return this._sendFile(item, req, res); // copied image stays on the phone clipboard
+    return json(res, { ok: true, action: 'sent', id: item.id, name: up.name, message: `${up.name} sent to your laptop` });
   }
 
   _sendFile(item, req, res, download) {
@@ -408,6 +508,7 @@ function readBody(req, limit) {
     req.on('data', (c) => { n += c.length; if (n > limit) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
+    req.resume(); // the body may have been paused by peek()
   });
 }
 function isLoopback(req) {

@@ -396,3 +396,5 @@ body.phone .toast { bottom: calc(86px + env(safe-area-inset-bottom)); }
 .code-in::placeholder { color: var(--line); letter-spacing: .18em; }
 .code-form .btn { width: 100%; height: 46px; border-radius: 14px; font-size: 15px; }
 .code-show { font-family: var(--mono); letter-spacing: .08em; color: var(--accent-ink) !important; white-space: nowrap; }
+
+.sub small { font: 500 12px/1 var(--font); color: var(--ink-2); margin-left: 6px; }

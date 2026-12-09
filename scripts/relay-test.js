@@ -17,6 +17,70 @@ module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatu
   for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
   ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
 
+  // OD_TEST=shortcut: exactly what the iPhone shortcuts send (no useful content type, name in x-name-hint).
+  if (process.env.OD_TEST === 'shortcut') {
+    const LINK = `${R}/api/sc?k=${hub.key}&d=phone-1-sc&n=iPhone`;
+    const post = async (doWhat, body, hint) => {
+      const r = await fetch(`${LINK}&do=${doWhat}`, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream', ...(hint ? { 'x-name-hint': hint } : {}) } });
+      return { status: r.status, ...(await r.json().catch(() => ({}))) };
+    };
+    const saved = (n) => fs.existsSync(path.join(hub.getSaveDir(), n));
+    const ftyp = (brand, size) => { const b = Buffer.alloc(size); b.writeUInt32BE(24, 0); b.write('ftyp' + brand, 4, 'latin1'); return b; };
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(5000)]);
+    const png = require('../src/main/icon').mark(64);
+
+    let r = await post('send', 'https://example.com/a link from Safari');
+    ok('shared text becomes text', r.status === 200 && hub.state.history[0].kind === 'text' && hub.state.history[0].from === 'iPhone', JSON.stringify(r));
+    r = await post('send', ftyp('heic', 30000), 'IMG_1234.HEIC');
+    ok('HEIC photo keeps its iPhone name', r.status === 200 && saved('IMG_1234.HEIC'), r.name);
+    r = await post('send', jpeg, 'IMG_2000.HEIC');
+    ok('photo converted to JPEG gets .jpg', r.status === 200 && saved('IMG_2000.jpg'), r.name);
+    r = await post('send', ftyp('qt  ', 200000), '.');
+    ok('video with no name gets a dated .mov name', r.status === 200 && /^Video .*\.mov$/.test(r.name || '') && saved(r.name), r.name);
+    r = await post('send', Buffer.concat([Buffer.from('PK\x03\x04', 'latin1'), crypto.randomBytes(3000)]), 'Budget.xlsx');
+    ok('a document keeps its own extension', r.status === 200 && saved('Budget.xlsx'), r.name);
+    r = await post('send', crypto.randomBytes(1 << 20), 'Archive.bin');
+    ok('unknown binary file is saved, not treated as text', r.status === 200 && saved('Archive.bin'), r.name);
+
+    r = await post('clip', 'copied on the phone');
+    ok('clipboard: new phone copy goes to the laptop', r.action === 'sent' && /sent/i.test(r.message), r.message);
+    r = await post('clip', 'copied on the phone');
+    ok('clipboard: pressing again does nothing', r.action === 'none', r.message);
+    hub.addItem({ kind: 'text', fromType: 'laptop', from: 'This laptop', text: 'copied on the laptop' });
+    r = await post('clip', 'copied on the phone');
+    ok('clipboard: newer laptop copy comes back', r.action === 'received' && r.text === 'copied on the laptop', r.message);
+    r = await post('clip', png);
+    ok('clipboard: a copied image is sent as a photo', r.action === 'sent' && /^Clipboard photo .*\.png$/.test(r.name || '') && saved(r.name), r.name);
+    r = await post('clip', '');
+    ok('clipboard: empty clipboard is handled', r.status === 200 && r.action, JSON.stringify(r));
+    // The hand-built Laptop Clipboard shortcut: Get Clipboard › Get Contents of URL (plain=1) › Copy to Clipboard.
+    const plain = async (body) => { const x = await fetch(`${LINK}&do=clip&plain=1`, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } }); return { status: x.status, type: x.headers.get('content-type'), buf: Buffer.from(await x.arrayBuffer()) }; };
+    let p = await plain('phone copy 2');
+    ok('plain clipboard: new phone copy is sent, phone keeps it', p.buf.toString() === 'phone copy 2' && hub.state.history.some((i) => i.text === 'phone copy 2'));
+    hub.addItem({ kind: 'text', fromType: 'laptop', from: 'This laptop', text: 'laptop copy 2' });
+    p = await plain('phone copy 2');
+    ok('plain clipboard: newer laptop copy is returned to copy', p.buf.toString() === 'laptop copy 2', p.buf.toString());
+    p = await plain('laptop copy 2');
+    ok('plain clipboard: in sync returns the same text', p.buf.toString() === 'laptop copy 2');
+    p = await plain(png);
+    ok('plain clipboard: copied image is sent and handed back intact', p.buf.equals(png) && /image\/png/.test(p.type || ''), p.type);
+    p = await plain('');
+    ok('plain clipboard: empty clipboard stays empty', p.status === 200 && p.buf.length === 0);
+    r = await fetch(`${R}/api/sc?k=wrong&do=send`, { method: 'POST', body: 'x' });
+    ok('wrong key refused', r.status === 401, String(r.status));
+
+    // The setup screen on the phone (served by this laptop, so it shows the current code).
+    const phone = new BrowserWindow({ width: 390, height: 844, show: true, webPreferences: { partition: 'sc-phone' } });
+    phone.webContents.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1');
+    await phone.loadURL(`http://127.0.0.1:${hub.port}/#k=${hub.key}`); await wait(1500);
+    await phone.webContents.executeJavaScript(`document.getElementById('btn-settings').click()`); await wait(700);
+    await phone.webContents.executeJavaScript(`document.getElementById('gest').click()`); await wait(1200);
+    await phone.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'phone-shortcuts.png'), i.toPNG()));
+    const errs = await phone.webContents.executeJavaScript('window.__errs || []');
+    ok('no page errors', errs.length === 0, errs.join(' | '));
+    return app.exit(0);
+  }
+
   // OD_TEST=code: a fresh phone (no storage, opened at the plain address) pairs by typing the laptop's code,
   // through the internet relay and directly over the local network.
   if (process.env.OD_TEST === 'code') {

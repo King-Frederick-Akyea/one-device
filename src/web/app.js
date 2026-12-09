@@ -521,38 +521,48 @@ async function openPair() {
   });
 }
 
-// Phone: guided iPhone Shortcuts setup. Every URL is one tap to copy.
+// Phone: build the two iPhone shortcuts (Apple only lets a Mac signed in to iCloud make one-tap installs).
+// Kept as short as possible: the laptop does all the thinking, so there's no If or menu to build.
 function openGestures() {
   const root = VIA_RELAY ? `${location.origin}${BASE}` : location.origin;
-  const SEND = `${root}/api/send?k=${KEY}`;
-  const LATEST = `${root}/api/latest?k=${KEY}`;
-  openSheet('gestures', 'iPhone gestures', `
-    <p class="lede">Two shortcuts, about three minutes, once. ${VIA_RELAY ? 'They work on any network.' : '<b>Tip:</b> open One Device from the anywhere link first so these work off your Wi-Fi too.'}</p>
-    <h3 class="sub">1 · Share › One Device</h3>
+  const LINK = `${root}/api/sc?k=${KEY}&d=${encodeURIComponent(DEVICE.id + '-sc')}&n=${encodeURIComponent(DEVICE.name)}`;
+  const SEND = `${LINK}&do=send`, CLIP = `${LINK}&do=clip&plain=1`;
+  openSheet('gestures', 'iPhone shortcuts', `
+    <p class="lede">Two small shortcuts, made once in the <b>Shortcuts</b> app (about 2 minutes). ${VIA_RELAY ? 'They work on any network.' : '<b>Tip:</b> open One Device from the anywhere link first so these also work away from this Wi-Fi.'}</p>
+
+    <h3 class="sub">1 · Send to Laptop <small>photos, videos, files, links</small></h3>
     <ol class="steps">
-      <li><div>Open <b>Shortcuts</b>, tap <b>+</b>, and name it <b>One Device</b>.</div></li>
-      <li><div>Tap <b>ⓘ</b> and turn on <b>Show in Share Sheet</b>.</div></li>
-      <li><div>Add <b>Repeat with Each</b> (item: <i>Shortcut Input</i>).</div></li>
-      <li><div>Inside it, add <b>Get Contents of URL</b> with this URL:${copyLine(SEND)}Tap <b>›</b>, set Method to <b>POST</b>, Request Body to <b>File</b>, and the file to <b>Repeat Item</b>.</div></li>
-      <li><div>Done. In Photos, tap <b>Share › One Device</b>. The original file goes to your laptop.</div></li>
+      <li><div>In <b>Shortcuts</b>, tap <b>+</b>. Name it <b>Send to Laptop</b>.</div></li>
+      <li><div>Tap <b>ⓘ</b> at the bottom and turn on <b>Show in Share Sheet</b>.</div></li>
+      <li><div>Add the action <b>Repeat with Each</b>. It should say <i>Repeat with each item in Shortcut Input</i>.</div></li>
+      <li><div>Add <b>Get Contents of URL</b> (it goes inside the repeat). Tap the URL and paste:${copyLine(SEND)}</div></li>
+      <li><div>Tap <b>›</b> on that action: <b>Method</b> POST, <b>Request Body</b> File, then tap <b>File</b> and choose <b>Repeat Item</b>.</div></li>
     </ol>
-    <h3 class="sub">2 · Control Center menu</h3>
+
+    <h3 class="sub">2 · Laptop Clipboard <small>one press, both directions</small></h3>
     <ol class="steps">
-      <li><div>New shortcut named <b>Laptop</b>. Add <b>Choose from Menu</b> with four options: <i>Send clipboard</i>, <i>Send latest photo</i>, <i>Pick photos</i>, <i>Get laptop clipboard</i>.</div></li>
-      <li><div><i>Send clipboard</i>: <b>Get Clipboard</b>, then <b>Get Contents of URL</b> (the same URL as above, POST, Request Body <b>File</b> = <i>Clipboard</i>).</div></li>
-      <li><div><i>Send latest photo</i>: <b>Get Latest Photos</b> (1, include screenshots), then <b>Get Contents of URL</b> (same URL, File = <i>Latest Photos</i>).</div></li>
-      <li><div><i>Pick photos</i>: <b>Select Photos</b> (Select Multiple on), then <b>Repeat with Each</b>, then <b>Get Contents of URL</b> (File = <i>Repeat Item</i>).</div></li>
-      <li><div><i>Get laptop clipboard</i>: <b>Get Contents of URL</b> with:${copyLine(LATEST)}then <b>Copy to Clipboard</b>.</div></li>
-      <li><div>Swipe down for <b>Control Center</b>, tap <b>+ › Add a Control › Shortcut</b> and pick <b>Laptop</b>. On iPhone 15 Pro and later you can also use <b>Settings › Action Button › Shortcut › Laptop</b>.</div></li>
+      <li><div>Tap <b>+</b> again. Name it <b>Laptop Clipboard</b>.</div></li>
+      <li><div>Add <b>Get Clipboard</b>.</div></li>
+      <li><div>Add <b>Get Contents of URL</b> and paste:${copyLine(CLIP)}Tap <b>›</b>: <b>Method</b> POST, <b>Request Body</b> File, <b>File</b> = <b>Clipboard</b>.</div></li>
+      <li><div>Add <b>Copy to Clipboard</b>. Done.</div></li>
     </ol>
-    <div class="note">Keep this link private: it is your key. If your phone is lost, use <b>Reset pairing</b> on the laptop.</div>`);
+    <div class="note">Whatever you copied on the phone goes to the laptop. If you copied something newer <b>on the laptop</b>, it comes to the phone instead. Copied images work too.</div>
+
+    <h3 class="sub">3 · Put them one tap away</h3>
+    <ol class="steps">
+      <li><div><b>Control Center</b>: swipe down from the top right, tap <b>+</b> › <b>Add a Control</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>.</div></li>
+      <li><div><b>Action Button</b> (iPhone 15 Pro and later): <b>Settings › Action Button</b> › <b>Shortcut</b> › <b>Laptop Clipboard</b>.</div></li>
+      <li><div><b>Photos</b>: select photos or videos › <b>Share</b> › <b>Send to Laptop</b>. Not in the list? Scroll down to <b>Edit Actions</b> and add it.</div></li>
+      <li><div>The first run asks to connect to One Device: tap <b>Always Allow</b>.</div></li>
+    </ol>
+    <div class="note">These links are your key: keep them private. Lost your phone? <b>Reset pairing</b> on the laptop. Through the internet, one file can be up to 100 MB; on the same Wi-Fi there is no limit.</div>`);
 }
 
 async function openSettings() {
   if (!isDesk) {
     const ios = /iPhone|iPad/.test(navigator.userAgent);
     openSheet('settings', 'This phone', `
-      ${ios ? `<div class="setting"><div><b>Set up iPhone gestures</b><small>Share › One Device, Control Center and Action Button</small></div><button class="btn accent small" id="gest" type="button">Set up</button></div>` : ''}
+      ${ios ? `<div class="setting"><div><b>iPhone shortcuts</b><small>Send from Share, Control Center and the Action Button</small></div><button class="btn accent small" id="gest" type="button">Set up</button></div>` : ''}
       <div class="setting"><div><b>Device name</b><small>How this phone appears on the laptop</small></div><button class="btn soft small" id="rename" type="button">${esc(DEVICE.name)}</button></div>
       <div class="setting"><div><b>Connection</b><small>${VIA_RELAY ? 'Any network, through your private relay' : 'Same Wi-Fi, direct'}</small></div></div>
       <div class="setting"><div><b>Disconnect</b><small>Forget this laptop on this phone</small></div><button class="btn ghost small" id="forget" type="button">Forget</button></div>`);
