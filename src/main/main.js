@@ -192,7 +192,7 @@ function startAutoUpdate() {
     autoUpdater.on('update-downloaded', (i) => notify('One Device updated', `Version ${i.version} installs when you restart`, () => { app.isQuitting = true; autoUpdater.quitAndInstall(); }));
     autoUpdater.on('error', () => {});
     const check = () => autoUpdater.checkForUpdates().catch(() => {});
-    check(); setInterval(check, 6 * 3600 * 1000);
+    check(); setInterval(check, 3600 * 1000);
   } catch (e) { console.warn('updater unavailable', e.message); }
 }
 
@@ -213,7 +213,13 @@ function startMacUpdateCheck() {
       }
     } catch {}
   };
-  check(); setInterval(check, 6 * 3600 * 1000);
+  check(); setInterval(check, 3600 * 1000);
+}
+
+// The relay keeps the current pairing code for 15 minutes so a phone can pair by typing it.
+function sendPairCode(c = hub._code) {
+  if (!c || c.exp < Date.now() || !tunnel) return;
+  tunnel.send({ t: 'pair-code', code: c.code, room: hub.room.id, key: hub.key, exp: c.exp });
 }
 
 // ---------- relay (any network) ----------
@@ -221,7 +227,7 @@ function startTunnel() {
   tunnel?.stop(); tunnel = null;
   if (!settings.relayUrl) { win?.webContents.send('relay', 'off'); return; }
   tunnel = new Tunnel({ relayUrl: settings.relayUrl, room: hub.room.id, token: hub.room.token, port: hub.port, hub });
-  tunnel.on('status', (st) => win?.webContents.send('relay', st));
+  tunnel.on('status', (st) => { win?.webContents.send('relay', st); if (st === 'online') sendPairCode(); });
   tunnel.start();
 }
 
@@ -246,6 +252,7 @@ function wireIpc() {
     const relay = settings.relayUrl ? settings.relayUrl.replace(/\/$/, '') : '';
     const url = hub.pairUrl(relay);
     return {
+      code: (() => { const c = hub.pairCode(); sendPairCode(c); return c.code; })(),
       url, relay, room: hub.room.id, relayStatus: tunnel ? tunnel.status : 'off', lanUrl: hub.lanUrl(addrs[0]?.address),
       key: hub.key, port: hub.port, host: hub.hostname(),
       addresses: addrs.map((a) => a.address),

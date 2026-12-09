@@ -17,6 +17,36 @@ module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatu
   for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
   ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
 
+  // OD_TEST=code: a fresh phone (no storage, opened at the plain address) pairs by typing the laptop's code,
+  // through the internet relay and directly over the local network.
+  if (process.env.OD_TEST === 'code') {
+    const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+    const js = (w, code) => w.webContents.executeJavaScript(code);
+    await js(win, `document.getElementById('btn-pair').click()`);
+    await wait(2500);
+    const shown = await js(win, `document.querySelector('.code-show')?.textContent || ''`);
+    ok('laptop shows a pairing code', /^[A-Z2-9]{3} [A-Z2-9]{3}$/.test(shown), shown);
+    await win.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'desk-pair.png'), i.toPNG()));
+    for (const [label, start] of [['internet relay', relay + '/'], ['direct Wi-Fi', `http://127.0.0.1:${hub.port}/`]]) {
+      const w = new BrowserWindow({ width: 390, height: 844, show: true, webPreferences: { partition: 'code-' + label } });
+      w.webContents.setUserAgent(ua); await w.loadURL(start); await wait(1500);
+      ok(`[${label}] fresh app asks to pair`, await js(w, `!document.getElementById('unpaired').hidden`));
+      await js(w, `(() => { const i = document.getElementById('code-in'); i.value = 'ZZZ999'; i.dispatchEvent(new Event('input')); document.getElementById('code-form').requestSubmit(); })()`);
+      await wait(2500);
+      ok(`[${label}] wrong code refused`, await js(w, `!document.getElementById('unpaired').hidden`));
+      if (label === 'internet relay') await w.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'phone-code.png'), i.toPNG()));
+      await js(w, `(() => { const i = document.getElementById('code-in'); i.value = ${JSON.stringify(shown.toLowerCase())}; i.dispatchEvent(new Event('input')); document.getElementById('code-form').requestSubmit(); })()`);
+      await wait(4000);
+      const label2 = await js(w, `document.querySelector('.presence-label').textContent`);
+      ok(`[${label}] right code pairs and connects`, /connected/.test(label2) && await js(w, `document.getElementById('unpaired').hidden`), label2);
+      if (label === 'internet relay') await w.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'phone-paired.png'), i.toPNG()));
+      w.destroy();
+    }
+    const errs = await win.webContents.executeJavaScript('window.__errs || []');
+    ok('no page errors', errs.length === 0, errs.join(' | '));
+    return app.exit(0);
+  }
+
   // OD_TEST=homescreen: the iPhone case. Pair by scanning (browser), then open the home-screen app,
   // which has its own empty storage and starts at the manifest's start_url.
   if (process.env.OD_TEST === 'homescreen') {

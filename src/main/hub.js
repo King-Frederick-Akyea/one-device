@@ -63,7 +63,18 @@ class Hub {
   attachSocket(ws, url) { this._onSocket(ws, url); }
   /** Private relay room: id is shared with phones (in the pairing link); the token proves this laptop owns it. */
   get room() { return { id: this.state.room, token: this.state.roomToken }; }
+  // Short code typed on the phone instead of scanning (6 characters, no look-alikes, 15 minutes).
+  pairCode() {
+    if (this._code && this._code.exp > Date.now() + 60000) return this._code;
+    const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    const code = Array.from(crypto.randomBytes(6), (b) => A[b % A.length]).join('');
+    this._code = { code, exp: Date.now() + 15 * 60000, misses: 0 };
+    this.emit?.('paircode', this._code);
+    this.onPairCode?.(this._code);
+    return this._code;
+  }
   resetKey() {
+    this._code = null;
     this.state.key = crypto.randomBytes(18).toString('base64url');
     this.state.devices = {};
     this._saveSoon();
@@ -202,6 +213,15 @@ class Hub {
       if (/^[\w-]*\.[\w-]+$/.test(pq)) m.start_url = '/?p=' + pq;
       res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(m));
+    }
+    // POST /pair {code}: the phone typed the laptop's short code (direct connection, no internet).
+    if (p === '/pair' && req.method === 'POST') {
+      let code = '';
+      try { code = String(JSON.parse((await readBody(req, 1024)).toString()).code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); } catch {}
+      const c = this._code;
+      if (c && c.exp > Date.now() && code === c.code) return json(res, { key: this.key, room: this.state.room });
+      if (c && ++c.misses >= 8) this._code = null; // too many wrong guesses: the laptop shows a fresh code
+      return json(res, { error: 'wrong code' }, 404);
     }
     if (req.method === 'GET' && !p.startsWith('/api/')) return this._static(p, res);
     if (!this._authed(req, url)) { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"not paired"}'); }

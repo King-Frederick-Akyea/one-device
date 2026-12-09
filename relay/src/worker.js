@@ -12,6 +12,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/app.webmanifest') return appManifest(request, env);
+    if (url.pathname === '/pair') return pairByCode(request, env);
     const m = url.pathname.match(ROOM_RE);
     if (!m) return env.ASSETS.fetch(request);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors() });
@@ -26,6 +27,16 @@ async function appManifest(request, env) {
   const p = new URL(request.url).searchParams.get('p') || '';
   if (/^[\w-]*\.[\w-]+$/.test(p)) m.start_url = '/?p=' + p;
   return new Response(JSON.stringify(m), { headers: { 'content-type': 'application/manifest+json', 'cache-control': 'no-store' } });
+}
+// Phone typed the laptop's short code: look it up (each code is its own tiny Durable Object, gone after 15 min).
+const CODE_RE = /^[A-HJKMNP-Z2-9]{6}$/;
+async function pairByCode(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors() });
+  if (request.method !== 'POST') return new Response('', { status: 405 });
+  let code = '';
+  try { code = String((await request.json()).code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); } catch {}
+  if (!CODE_RE.test(code)) return Response.json({ error: 'wrong code' }, { status: 404, headers: cors() });
+  return env.ROOM.get(env.ROOM.idFromName('code:' + code)).fetch('https://code/__code/get');
 }
 const cors = () => ({ 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS' });
 const frame = (type, id, payload) => {
@@ -53,6 +64,7 @@ export class Room extends DurableObject {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/__code/')) return this.codeStore(url.pathname, request);
     const rest = url.pathname.match(ROOM_RE)[2] || '/';
     const upgrade = request.headers.get('upgrade') === 'websocket';
 
@@ -141,6 +153,19 @@ export class Room extends DurableObject {
     return res;
   }
 
+  async codeStore(path, request) {
+    if (path === '/__code/set') {
+      const v = await request.json();
+      await this.ctx.storage.put('v', v);
+      await this.ctx.storage.setAlarm(v.exp);
+      return new Response('ok');
+    }
+    const v = await this.ctx.storage.get('v');
+    if (!v || v.exp < Date.now()) return Response.json({ error: 'wrong code' }, { status: 404, headers: cors() });
+    return Response.json({ room: v.room, key: v.key }, { headers: { ...cors(), 'cache-control': 'no-store' } });
+  }
+  async alarm() { await this.ctx.storage.deleteAll(); }
+
   async webSocketMessage(ws, msg) {
     const a = ws.deserializeAttachment() || {};
     if (a.role !== 'hub') return; // phones only listen
@@ -173,6 +198,12 @@ export class Room extends DurableObject {
         p.serializeAttachment({ ...p.deserializeAttachment(), accepted: true });
         try { p.send(JSON.stringify({ type: 'hub', online: true })); } catch {}
       } break;
+      case 'pair-code': {
+        if (!CODE_RE.test(m.code || '') || !m.key || !m.room) break;
+        const exp = Math.min(Number(m.exp) || 0, Date.now() + 15 * 60000);
+        await this.env.ROOM.get(this.env.ROOM.idFromName('code:' + m.code)).fetch('https://code/__code/set', { method: 'POST', body: JSON.stringify({ room: m.room, key: m.key, exp }) });
+        break;
+      }
       case 'ws-reject': for (const p of this.ctx.getWebSockets('sid:' + m.sid)) p.close(m.code || 4001, 'rejected'); break;
     }
   }

@@ -486,6 +486,7 @@ async function openPair() {
         <span class="badge ${any ? 'ok' : ''}"><i></i>${RELAY_LABEL[info.relayStatus] || ''}</span>
         <ol>
           <li>Open your phone's <b>camera</b> and scan the code. You pair once.</li>
+          <li>Or type <b class="code-show">${info.code.slice(0, 3)} ${info.code.slice(3)}</b> in One Device on the phone.</li>
           <li>Tap <b>Share › Add to Home Screen</b> so One Device lives next to your apps.</li>
           <li>${any ? 'From then on it works on <b>any network</b>: Wi-Fi, mobile data, anywhere.' : 'Keep the phone on the <b>same Wi-Fi</b> as this laptop, or on its hotspot.'}</li>
         </ol>
@@ -612,6 +613,31 @@ function handleLaunch() {
   if ([...q.keys()].some((k) => k !== 'p')) history.replaceState(null, '', pairedHome());
 }
 if (!isDesk && isSecureContext && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+// Pair by typing the laptop's 6-character code: works in any browser or home-screen app, no camera needed.
+$('#code-in').addEventListener('input', (e) => {
+  const v = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  e.target.value = v.length > 3 ? v.slice(0, 3) + ' ' + v.slice(3) : v;
+});
+$('#code-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const inp = $('#code-in'), btn = e.target.querySelector('button');
+  const code = inp.value.replace(/\s/g, '');
+  if (code.length !== 6) { inp.focus(); return; }
+  btn.disabled = true; btn.textContent = 'Connecting…';
+  try {
+    const r = await fetch('/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
+    if (!r.ok) throw new Error('wrong');
+    const { key, room } = await r.json();
+    localStorage.setItem('od.key', key);
+    if (room) localStorage.setItem('od.room', room);
+    location.replace(location.protocol === 'https:' && room ? `/?p=${room}.${key}` : '/');
+  } catch {
+    btn.disabled = false; btn.textContent = 'Connect';
+    inp.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-8px)' }, { transform: 'translateX(7px)' }, { transform: 'translateX(-4px)' }, { transform: 'translateX(0)' }], { duration: 380, easing: 'ease-out' });
+    toast(navigator.onLine ? "That code didn't work. Check the code on your laptop." : 'No connection. Join the same Wi-Fi as your laptop.');
+  }
+});
 
 // ---------- boot ----------
 if (!KEY && !isDesk && !/iPhone|iPad|Android/.test(navigator.userAgent) && location.protocol === 'https:') location.replace('/download.html'); // a computer opened the site: show downloads
