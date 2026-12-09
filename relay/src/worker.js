@@ -11,6 +11,7 @@ const T_REQ_BODY = 1, T_RES_BODY = 2;
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === '/app.webmanifest') return appManifest(request, env);
     const m = url.pathname.match(ROOM_RE);
     if (!m) return env.ASSETS.fetch(request);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors() });
@@ -19,6 +20,13 @@ export default {
   },
 };
 
+// Install manifest whose start address carries the pairing, so the iPhone home-screen app opens paired.
+async function appManifest(request, env) {
+  const m = await (await env.ASSETS.fetch(new URL('/manifest.webmanifest', request.url))).json();
+  const p = new URL(request.url).searchParams.get('p') || '';
+  if (/^[\w-]*\.[\w-]+$/.test(p)) m.start_url = '/?p=' + p;
+  return new Response(JSON.stringify(m), { headers: { 'content-type': 'application/manifest+json', 'cache-control': 'no-store' } });
+}
 const cors = () => ({ 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS' });
 const frame = (type, id, payload) => {
   const b = new Uint8Array(5 + payload.byteLength);

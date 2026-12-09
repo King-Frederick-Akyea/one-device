@@ -7,18 +7,33 @@ document.body.classList.add(isDesk ? 'desk' : 'phone');
 if (isDesk && window.desk.platform === 'darwin') document.body.classList.add('mac');
 
 // ---------- identity & key ----------
+// The pairing arrives in the QR link (#r=ROOM&k=KEY) or in the app's own address (?p=ROOM.KEY).
 const hashP = new URLSearchParams(location.hash.slice(1));
-if (hashP.get('k')) {
-  localStorage.setItem('od.key', hashP.get('k'));
-  if (hashP.get('r')) localStorage.setItem('od.room', hashP.get('r'));
-  history.replaceState(null, '', location.pathname + location.search);
+let inK = hashP.get('k'), inR = hashP.get('r');
+const qP = new URLSearchParams(location.search).get('p');
+if (!inK && !isDesk && qP && /^[\w-]*\.[\w-]+$/.test(qP)) [inR, inK] = qP.split('.');
+if (inK) {
+  localStorage.setItem('od.key', inK);
+  if (inR) localStorage.setItem('od.room', inR);
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 }
 const KEY = localStorage.getItem('od.key');
 // Opened from the hosted site: talk to the laptop through its private relay room (works on any network).
-// Opened from the laptop's LAN address (port 47100): talk to it directly (works with no internet at all).
+// Opened from the laptop's LAN address (plain http): talk to it directly (works with no internet at all).
 const ROOM = localStorage.getItem('od.room');
-const VIA_RELAY = !isDesk && location.port !== '47100' && !!ROOM;
+const VIA_RELAY = !isDesk && location.protocol === 'https:' && !!ROOM;
 const BASE = VIA_RELAY ? `/r/${ROOM}` : '';
+// iPhone home-screen apps get their own storage, separate from Safari and Chrome, and open the address they
+// were added from. So the pairing lives in the page address and the install manifest: "Add to Home Screen"
+// then carries it, and the home-screen app is paired from its very first launch.
+const PAIR_Q = !isDesk && KEY ? `${VIA_RELAY ? ROOM : ''}.${KEY}` : '';
+const pairedHome = () => (PAIR_Q ? `/?p=${PAIR_Q}` : '/');
+if (PAIR_Q) {
+  const q = new URLSearchParams(location.search); q.set('p', PAIR_Q);
+  history.replaceState(null, '', '/?' + q.toString().replace(/%7E/g, '~'));
+  document.querySelector('link[rel=manifest]')?.setAttribute('href', `/app.webmanifest?p=${encodeURIComponent(PAIR_Q)}`);
+}
+const unpair = () => { localStorage.removeItem('od.key'); localStorage.removeItem('od.room'); location.replace('/'); };
 let hubOnline = true;
 const DEVICE = (() => {
   if (isDesk) return { id: 'laptop', name: 'This laptop', type: 'laptop' };
@@ -36,7 +51,7 @@ const feed = $('#feed');
 const items = new Map();   // id -> item
 const nodes = new Map();   // id -> <li>
 const pending = new Map(); // id -> {name,total,received,...}
-let presence = [];
+let presence = [], paired = [];
 
 // ---------- formatting ----------
 const fmtBytes = (n) => { if (!n && n !== 0) return ''; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${u[i]}`; };
@@ -192,7 +207,7 @@ function renderAll(list) {
 setInterval(() => document.querySelectorAll('time[data-ts]').forEach((t) => (t.textContent = ago(+t.dataset.ts))), 30000);
 
 // ---------- live connection ----------
-let ws, retry = 0;
+let ws, retry = 0, retryTimer = 0;
 function connect() {
   const u = new URL(BASE + '/ws', location.href);
   u.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -200,7 +215,9 @@ function connect() {
   ws = new WebSocket(u);
   ws.onopen = () => { retry = 0; };
   ws.onmessage = (e) => {
+    if (e.data === 'pong') return;
     const m = JSON.parse(e.data);
+    if (m.paired) paired = m.paired;
     if (m.type === 'hello') { renderAll(m.history); setPresence(m.presence, true); }
     else if (m.type === 'presence') setPresence(m.presence, true);
     else if (m.type === 'hub') { hubOnline = m.online; setPresence(presence, true); }
@@ -212,10 +229,25 @@ function connect() {
   };
   ws.onclose = (e) => {
     setPresence([], false);
-    if (e.code === 4001) { localStorage.removeItem('od.key'); location.reload(); return; }
-    setTimeout(connect, Math.min(8000, 400 * 2 ** retry++));
+    if (e.code === 4001) return unpair();
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, Math.min(8000, 400 * 2 ** retry++));
   };
 }
+// iPhone freezes web pages in the background and their connection silently dies.
+// Coming back to the app: reconnect at once, or check that the open connection still answers.
+function wake() {
+  if (!KEY || document.visibilityState !== 'visible') return;
+  if (!ws || ws.readyState > 1) { clearTimeout(retryTimer); retry = 0; connect(); return; }
+  if (ws.readyState !== 1) return;
+  const s = ws; let alive = false;
+  s.addEventListener('message', () => { alive = true; }, { once: true });
+  try { s.send('ping'); } catch {}
+  setTimeout(() => { if (!alive && s === ws) { retry = 0; s.close(); } }, 2500);
+}
+document.addEventListener('visibilitychange', wake);
+addEventListener('pageshow', (e) => e.persisted && wake());
+addEventListener('online', wake);
 function setPresence(list, online) {
   const el = $('#presence'), label = el.querySelector('.presence-label');
   const prevCount = presence.length;
@@ -224,7 +256,7 @@ function setPresence(list, online) {
   el.classList.toggle('off', !online);
   let text;
   if (!online) text = isDesk ? 'Starting…' : 'Reconnecting…';
-  else if (isDesk) text = list.length ? `${[...new Set(list.map((d) => d.name))].join(', ')} connected` : 'No phone connected';
+  else if (isDesk) text = list.length ? `${[...new Set(list.map((d) => d.name))].join(', ')} connected` : paired.length ? `${paired.join(', ')} ready` : 'No phone connected';
   else text = hubOnline ? (VIA_RELAY ? 'Laptop connected · anywhere' : 'Laptop connected') : 'Laptop is offline';
   if (!isDesk && !hubOnline) { el.classList.remove('on'); el.classList.add('off'); }
   if (label.textContent !== text) {
@@ -371,7 +403,9 @@ if (isDesk) {
   window.desk.onSettings(renderDest);
   $('#dest').onclick = () => window.desk.pickFolder();
   $('#btn-pair').onclick = openPair;
-  $('#presence').onclick = () => (presence.length ? null : openPair());
+  $('#presence').onclick = () => (presence.length ? null : paired.length
+    ? toast('Your phone can send anytime from Share or Control Center. It shows as connected while One Device is open on it.')
+    : openPair());
   const os = window.desk.platform;
   $('#hk').textContent = os === 'darwin' ? '⌃ ⌥ O' : 'Ctrl Alt Space';
   $('#kc').textContent = os === 'darwin' ? '⌘ C' : 'Ctrl C';
@@ -523,7 +557,7 @@ async function openSettings() {
       <div class="setting"><div><b>Disconnect</b><small>Forget this laptop on this phone</small></div><button class="btn ghost small" id="forget" type="button">Forget</button></div>`);
     $('#gest')?.addEventListener('click', () => closeSheet().then(openGestures));
     $('#rename').onclick = () => { const n = prompt('Name this phone', DEVICE.name); if (n?.trim()) { localStorage.setItem('od.name', n.trim()); location.reload(); } };
-    $('#forget').onclick = () => { localStorage.removeItem('od.key'); localStorage.removeItem('od.room'); location.reload(); };
+    $('#forget').onclick = unpair;
     return;
   }
   const s = await window.desk.getSettings();
@@ -575,12 +609,12 @@ function handleLaunch() {
   if (q.has('share')) takeShared();
   if (q.get('action') === 'files') toast('Tap + to pick photos and files');
   if (q.get('action') === 'paste') $('#btn-paste')?.hidden === false ? $('#btn-paste').click() : $('#compose').focus();
-  if (q.size) history.replaceState(null, '', '/');
+  if ([...q.keys()].some((k) => k !== 'p')) history.replaceState(null, '', pairedHome());
 }
 if (!isDesk && isSecureContext && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 // ---------- boot ----------
-if (!KEY && !isDesk && !/iPhone|iPad|Android/.test(navigator.userAgent) && location.port !== '47100') location.replace('/download.html'); // a computer opened the site: show downloads
+if (!KEY && !isDesk && !/iPhone|iPad|Android/.test(navigator.userAgent) && location.protocol === 'https:') location.replace('/download.html'); // a computer opened the site: show downloads
 if (!KEY) { $('#unpaired').hidden = false; }
 else {
   fetch(BASE + '/api/ping', { headers: headers() }).then((r) => {

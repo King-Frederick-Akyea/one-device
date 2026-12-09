@@ -161,9 +161,10 @@ class Hub {
       this.state.devices[ws.device.id] = { name: ws.device.name, seen: Date.now() };
       this._saveSoon();
     }
-    ws.send(JSON.stringify({ type: 'hello', history: this.state.history.slice(0, 120).map((i) => this.publicItem(i)), presence: this.presence() }));
-    this.broadcast({ type: 'presence', presence: this.presence() });
-    ws.on('close', () => { this.sockets.delete(ws); this.broadcast({ type: 'presence', presence: this.presence() }); });
+    ws.send(JSON.stringify({ type: 'hello', history: this.state.history.slice(0, 120).map((i) => this.publicItem(i)), presence: this.presence(), paired: this.paired() }));
+    this.broadcast({ type: 'presence', presence: this.presence(), paired: this.paired() });
+    ws.on('close', () => { this.sockets.delete(ws); this.broadcast({ type: 'presence', presence: this.presence(), paired: this.paired() }); });
+    ws.on('message', (d) => { if (String(d) === 'ping') { try { ws.send('pong'); } catch {} } });
     ws.on('error', () => {});
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -171,6 +172,7 @@ class Hub {
       for (const s of this.sockets) { if (!s.isAlive) { s.terminate(); continue; } s.isAlive = false; s.ping(); }
     }, 15000);
   }
+  paired() { return [...new Set(Object.values(this.state.devices).map((d) => d.name))]; }
   presence() {
     const seen = new Map();
     for (const ws of this.sockets) if (ws.device.type !== 'laptop') seen.set(ws.device.id, ws.device);
@@ -193,6 +195,14 @@ class Hub {
     const p = url.pathname;
     res.setHeader('cache-control', 'no-store');
 
+    // Install manifest that opens the home-screen app already paired (see app.js).
+    if (p === '/app.webmanifest') {
+      const m = JSON.parse(fs.readFileSync(path.join(WEB_DIR, 'manifest.webmanifest'), 'utf8'));
+      const pq = url.searchParams.get('p') || '';
+      if (/^[\w-]*\.[\w-]+$/.test(pq)) m.start_url = '/?p=' + pq;
+      res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(m));
+    }
     if (req.method === 'GET' && !p.startsWith('/api/')) return this._static(p, res);
     if (!this._authed(req, url)) { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"not paired"}'); }
 

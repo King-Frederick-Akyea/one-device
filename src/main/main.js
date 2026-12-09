@@ -275,7 +275,7 @@ function wireIpc() {
 
 app.whenReady().then(async () => {
   settings = loadSettings();
-  hub = new Hub({ dataDir: app.getPath('userData'), getSaveDir: () => settings.saveDir, onIncoming });
+  hub = new Hub({ port: SHOT ? Number(process.env.OD_PORT || 47101) : 47100, dataDir: app.getPath('userData'), getSaveDir: () => settings.saveDir, onIncoming });
   try { await hub.start(); } catch (e) {
     dialog.showErrorBox('One Device', `Couldn't start on port ${hub.port}: ${e.message}`); app.quit(); return;
   }

@@ -17,6 +17,47 @@ module.exports = async function relayTest({ hub, win, outDir, relay, tunnelStatu
   for (let i = 0; i < 40 && tunnelStatus() !== 'online'; i++) await wait(250);
   ok('laptop tunnel online', tunnelStatus() === 'online', tunnelStatus());
 
+  // OD_TEST=homescreen: the iPhone case. Pair by scanning (browser), then open the home-screen app,
+  // which has its own empty storage and starts at the manifest's start_url.
+  if (process.env.OD_TEST === 'homescreen') {
+    const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+    const open = async (partition, url) => {
+      const w = new BrowserWindow({ width: 390, height: 844, show: true, webPreferences: { partition } });
+      w.webContents.setUserAgent(ua); await w.loadURL(url); await wait(2500); return w;
+    };
+    const js = (w, code) => w.webContents.executeJavaScript(code);
+    const browser = await open('safari', `${relay}/#r=${hub.room.id}&k=${hub.key}`);
+    const addr = await js(browser, 'location.href');
+    ok('after scanning, the address keeps the pairing', addr.includes(`?p=${hub.room.id}.${hub.key}`), addr.replace(hub.key, 'KEY'));
+    const mhref = await js(browser, `document.querySelector('link[rel=manifest]').href`);
+    const man = await (await fetch(mhref)).json();
+    ok('install manifest opens the app paired', man.start_url === `/?p=${hub.room.id}.${hub.key}`, man.start_url.replace(hub.key, 'KEY'));
+    ok('browser shows connected', /connected/.test(await js(browser, `document.querySelector('.presence-label').textContent`)));
+    browser.destroy();
+    await wait(2500);
+    const deskLabel = await win.webContents.executeJavaScript(`document.querySelector('.presence-label').textContent`);
+    ok('laptop shows the phone as ready after it leaves', /ready/.test(deskLabel), deskLabel);
+    // Home-screen app: brand-new storage (separate partition), opened at start_url, exactly like iOS does.
+    const home = await open('homescreen', new URL(man.start_url, relay).href);
+    const homeLabel = await js(home, `document.querySelector('.presence-label').textContent`);
+    const unpairedShown = await js(home, `!document.getElementById('unpaired').hidden`);
+    ok('home-screen app opens paired and connected', /connected/.test(homeLabel) && !unpairedShown, homeLabel);
+    // Coming back from the background with a dead connection: reconnects on its own.
+    await js(home, `(() => { const R = WebSocket.prototype.send; window.__sent = 0; WebSocket.prototype.send = function (d) { window.__sent++; return R.call(this, d); }; })()`);
+    await js(home, `Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange'))`);
+    await wait(3000);
+    ok('returning to the app checks the connection', (await js(home, 'window.__sent')) >= 1 && /connected/.test(await js(home, `document.querySelector('.presence-label').textContent`)));
+    // Send from the home-screen app, arrives on the laptop.
+    await js(home, `document.getElementById('compose').value = 'from the home screen app'; document.getElementById('compose').dispatchEvent(new Event('input')); document.getElementById('btn-send').click()`);
+    await wait(3000);
+    ok('home-screen app can send to the laptop', hub.state.history.some((i) => i.text === 'from the home screen app'));
+    await home.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'home-app.png'), i.toPNG()));
+    await win.webContents.capturePage().then((i) => fs.writeFileSync(path.join(outDir, 'desk.png'), i.toPNG()));
+    const errs = [...await win.webContents.executeJavaScript('window.__errs || []'), ...await js(home, 'window.__errs || []')];
+    ok('no page errors', errs.length === 0, errs.join(' | '));
+    return app.exit(0);
+  }
+
   // OD_TEST=download: only measure laptop -> phone through the relay (file put on the laptop over loopback).
   if (process.env.OD_TEST === 'download') {
     const mb = Number(process.env.OD_MB || 40), data = crypto.randomBytes(mb * 1024 * 1024);
