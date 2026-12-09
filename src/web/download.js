@@ -19,4 +19,14 @@ if (mobile) {
   main.href = base + builds[os].file;
 }
 document.getElementById('others').innerHTML = Object.entries(builds).filter(([k]) => mobile || k !== os)
-  .map(([, b]) => `<a href="${base + b.file}">${b.label}</a>`).join('');
+  .map(([k, b]) => `<a data-os="${k}" href="${base + b.file}">${b.label}</a>`).join('');
+
+// If the newest release is missing a file (one system's build failed), link to the newest release that has it.
+fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`).then((r) => r.ok ? r.json() : []).then((releases) => {
+  for (const [k, b] of Object.entries(builds)) {
+    const asset = releases.filter((r) => !r.draft).flatMap((r) => r.assets).find((a) => a.name === b.file);
+    if (!asset) continue;
+    if (!mobile && k === os) main.href = asset.browser_download_url;
+    const a = document.querySelector(`#others a[data-os="${k}"]`); if (a) a.href = asset.browser_download_url;
+  }
+}).catch(() => {});

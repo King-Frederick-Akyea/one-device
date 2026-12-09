@@ -1,6 +1,6 @@
 {
   "name": "one-device",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Phone and laptop as one device: clipboard, photos, videos and files, offline, full quality.",
   "main": "src/main/main.js",
   "scripts": {
@@ -104,7 +104,7 @@
         "provider": "github",
         "owner": "King-Frederick-Akyea",
         "repo": "one-device",
-        "releaseType": "release"
+        "releaseType": "draft"
       }
     ]
   },
